@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-reconcile" tracker="#3110" reason="Own the one place that turns a decision into cluster writes, including the authorization check that has to run before a key exists rather than before a Secret is written."
 //! Carrying out one decision.
 //!
 //! Everything difficult already happened elsewhere: [`super::state`] decided
@@ -15,121 +14,21 @@
 //! **It never widens what it was given.** The reconciler holds one scope, one
 //! owner, one issuer. A profile arrives as an argument; a scope does not.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
-use super::issuer::{IssuanceRequest, Issuer, IssuerError, IssuerId};
-use super::profile::{CertificateProfile, InstanceScope};
-use super::projection::{
-    material_secret, read_state, trust_bundle_secret, Owner, TrustBundle, CERT_KEY,
-    PRIVATE_KEY_KEY, TRUST_BUNDLE_KEY,
+use crate::domain::certificate::issuer::{IssuanceRequest, Issuer, IssuerError, IssuerId};
+use crate::domain::certificate::profile::{CertificateProfile, InstanceScope};
+use crate::domain::certificate::projection::{
+    Owner, TrustBundle, CERT_KEY, PRIVATE_KEY_KEY, TRUST_BUNDLE_KEY,
 };
-use super::state::{next_action, retry_after, Action, Desired, Observed};
-use super::status::{redact, CertificateFacts};
-
-/// A Secret as read out of the cluster, already base64-decoded.
-#[derive(Clone, Debug, Default)]
-pub struct StoredSecret {
-    pub data: BTreeMap<String, Vec<u8>>,
-    pub annotations: BTreeMap<String, String>,
-}
-
-/// Reading and writing the one Secret this lifecycle owns.
-///
-/// A trait rather than a `kube::Api` so the lifecycle is testable without a
-/// cluster, and — the reason that matters more — so the set of operations is
-/// finite and inspectable. There is no `delete`.
-pub trait SecretStore: Send + Sync {
-    fn read<'a>(
-        &'a self,
-        namespace: &'a str,
-        name: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<Option<StoredSecret>, StoreError>>;
-
-    /// Apply `object` with merge semantics. Trust-only projection widens
-    /// `ca.crt` without deleting live leaf keys; the Kubernetes store
-    /// materializes omitted lifecycle-owned fields before server-side apply.
-    fn apply<'a>(
-        &'a self,
-        object: Value,
-    ) -> futures::future::BoxFuture<'a, Result<(), StoreError>>;
-}
-
-/// Classification of errors arising from a [`SecretStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StoreErrorKind {
-    /// HTTP 403: Forbidden - configuration/RBAC fault, not retryable.
-    Forbidden,
-    /// HTTP 409: Conflict - SSA field conflict or resource version mismatch, retryable.
-    Conflict,
-    /// 5xx HTTP error or transport failure - transient unavailability, retryable.
-    Unavailable,
-    /// Malformed input object or invalid structure - configuration fault, not retryable.
-    Malformed,
-    /// Other API error with status code.
-    Other(u16),
-}
-
-/// Why a Secret could not be read or written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreError {
-    pub kind: StoreErrorKind,
-    pub message: String,
-}
-
-impl StoreError {
-    pub fn new(kind: StoreErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: redact(&message.into()),
-        }
-    }
-
-    pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(StoreErrorKind::Forbidden, message)
-    }
-
-    pub fn conflict(message: impl Into<String>) -> Self {
-        Self::new(StoreErrorKind::Conflict, message)
-    }
-
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self::new(StoreErrorKind::Unavailable, message)
-    }
-
-    pub fn malformed(message: impl Into<String>) -> Self {
-        Self::new(StoreErrorKind::Malformed, message)
-    }
-
-    pub fn kind(&self) -> &StoreErrorKind {
-        &self.kind
-    }
-
-    pub fn retryable(&self) -> bool {
-        match self.kind {
-            StoreErrorKind::Conflict | StoreErrorKind::Unavailable => true,
-            StoreErrorKind::Forbidden | StoreErrorKind::Malformed => false,
-            StoreErrorKind::Other(code) => code >= 500 || code == 429,
-        }
-    }
-}
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.kind {
-            StoreErrorKind::Forbidden => write!(f, "forbidden: {}", self.message),
-            StoreErrorKind::Conflict => write!(f, "conflict: {}", self.message),
-            StoreErrorKind::Unavailable => write!(f, "unavailable: {}", self.message),
-            StoreErrorKind::Malformed => write!(f, "malformed object: {}", self.message),
-            StoreErrorKind::Other(code) => write!(f, "api error ({code}): {}", self.message),
-        }
-    }
-}
-
-impl std::error::Error for StoreError {}
+use crate::domain::certificate::secret_store::{SecretStore, StoreError};
+use crate::domain::certificate::state::{next_action, retry_after, Action, Desired, Observed};
+use crate::domain::certificate::status::{redact, CertificateFacts};
+use crate::infrastructure::certificate::secret_layout::{
+    material_secret, read_state, trust_bundle_secret,
+};
 
 /// Why a reconcile could not complete.
 #[derive(Debug)]
@@ -358,100 +257,3 @@ fn requeue_for(action: &Action, now: DateTime<Utc>, failures: u32) -> Duration {
 
 /// Keys a caller should expect to find in a fully projected Secret.
 pub const PROJECTED_KEYS: [&str; 3] = [CERT_KEY, PRIVATE_KEY_KEY, TRUST_BUNDLE_KEY];
-
-/// An in-memory [`SecretStore`], so the lifecycle can be driven without a
-/// cluster. Shipped rather than test-gated for the same reason as
-/// [`super::ephemeral::EphemeralIssuer`]: R8's no-cloud build has to be able to
-/// exercise something.
-pub struct MemoryStore {
-    secrets: std::sync::Mutex<BTreeMap<String, StoredSecret>>,
-    applies: std::sync::atomic::AtomicU64,
-}
-
-impl Default for MemoryStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MemoryStore {
-    pub fn new() -> Self {
-        Self {
-            secrets: std::sync::Mutex::new(BTreeMap::new()),
-            applies: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    pub fn get(&self, namespace: &str, name: &str) -> Option<StoredSecret> {
-        self.secrets
-            .lock()
-            .expect("memory store")
-            .get(&format!("{namespace}/{name}"))
-            .cloned()
-    }
-
-    pub fn apply_count(&self) -> u64 {
-        self.applies.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl SecretStore for MemoryStore {
-    fn read<'a>(
-        &'a self,
-        namespace: &'a str,
-        name: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<Option<StoredSecret>, StoreError>> {
-        Box::pin(futures::future::ready(Ok(self.get(namespace, name))))
-    }
-
-    fn apply<'a>(
-        &'a self,
-        object: Value,
-    ) -> futures::future::BoxFuture<'a, Result<(), StoreError>> {
-        let namespace = object["metadata"]["namespace"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let name = object["metadata"]["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let mut secrets = self.secrets.lock().expect("memory store");
-        let mut changed = false;
-        let entry = match secrets.entry(format!("{namespace}/{name}")) {
-            std::collections::btree_map::Entry::Vacant(v) => {
-                changed = true;
-                v.insert(StoredSecret::default())
-            }
-            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-        };
-        // Merge semantics, matching a server-side apply of the fields present:
-        // a trust-bundle-only apply must leave the leaf keys where they are.
-        if let Some(data) = object["stringData"].as_object() {
-            for (key, value) in data {
-                if let Some(text) = value.as_str() {
-                    let bytes = text.as_bytes().to_vec();
-                    if entry.data.get(key) != Some(&bytes) {
-                        entry.data.insert(key.clone(), bytes);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if let Some(annotations) = object["metadata"]["annotations"].as_object() {
-            for (key, value) in annotations {
-                if let Some(text) = value.as_str() {
-                    if entry.annotations.get(key) != Some(&text.to_string()) {
-                        entry.annotations.insert(key.clone(), text.to_string());
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if changed {
-            self.applies
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        Box::pin(futures::future::ready(Ok(())))
-    }
-}

@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-ephemeral-issuer" tracker="#3110" reason="Own an in-process CA that makes the whole lifecycle exercisable without a cloud account, so the rotation and expiry paths are covered by tests that run in CI rather than only by a manual GKE pass."
 //! An in-process certificate authority.
 //!
 //! Every interesting property of this lifecycle — renewal fires at the right
@@ -31,9 +30,11 @@ use rcgen::{
     IsCa, KeyPair, KeyUsagePurpose,
 };
 
-use super::digest::hex_sha256;
-use super::issuer::{IssuanceRequest, IssuedMaterial, Issuer, IssuerError, IssuerId};
-use super::profile::ExtendedUsage;
+use crate::domain::certificate::digest::hex_sha256;
+use crate::domain::certificate::issuer::{
+    IssuanceRequest, IssuedMaterial, Issuer, IssuerError, IssuerId,
+};
+use crate::domain::certificate::profile::ExtendedUsage;
 
 /// A self-signed CA that signs in memory.
 pub struct EphemeralIssuer {
@@ -228,4 +229,3 @@ mod tests {
         assert_eq!(issuer.issued_count(), 0);
     }
 }
-// HANDWRITE-END

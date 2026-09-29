@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-kubernetes-store" tracker="#3221" reason="Kubernetes API backed SecretStore for certificate projection"
 //! Kubernetes API implementation of [`super::reconcile::SecretStore`].
 //!
 //! Projects certificate secrets directly to a Kubernetes cluster using Server-Side
@@ -12,12 +11,14 @@ use k8s_openapi::ByteString;
 use kube::api::{Api, Patch, PatchParams};
 use serde_json::Value;
 
-use super::projection::{
+use crate::domain::certificate::projection::{
     CERT_KEY, IDENTITY_DIGEST_ANNOTATION, LEAF_ISSUER_ANNOTATION, PRIVATE_KEY_KEY,
     TRUST_BUNDLE_ANNOTATION, TRUST_BUNDLE_KEY,
 };
-use super::reconcile::{SecretStore, StoreError, StoreErrorKind, StoredSecret};
-use super::status::redact;
+use crate::domain::certificate::secret_store::{
+    SecretStore, StoreError, StoreErrorKind, StoredSecret,
+};
+use crate::domain::certificate::status::redact;
 
 /// Field manager name used for Server-Side Apply of certificate secrets.
 pub const FIELD_MANAGER: &str = "service-k8s-certificate";
@@ -322,4 +323,3 @@ impl SecretStore for KubernetesSecretStore {
         })
     }
 }
-// HANDWRITE-END

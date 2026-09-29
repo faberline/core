@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! `service-k8s` — the ecosystem's shared Kubernetes operator scaffold.
 //!
 //! Every axiom service that ships a CRD reconciles the same way: a controller
@@ -13,8 +12,13 @@
 //! the shared service kit (`raft-core` + `raft-runtime` + `transport-h2c` + `service-http` +
 //! `service-backup` + `cli-std` + this).
 
+mod application;
+mod compat;
+mod domain;
+mod infrastructure;
+
 #[cfg(feature = "certificate")]
-pub mod certificate;
+pub use compat::certificate;
 #[cfg(feature = "controller")]
 pub mod controller;
 pub mod crd;
@@ -32,9 +36,14 @@ pub mod service;
 pub mod stateful;
 
 #[cfg(feature = "certificate")]
-pub use certificate::{
-    CertificateFacts, CertificateProfile, InstanceScope, Issuer, IssuerId, Purpose, Reconciler,
-};
+pub use application::certificate::reconcile::Reconciler;
+#[cfg(feature = "certificate")]
+pub use domain::certificate::issuer::{Issuer, IssuerId};
+#[cfg(feature = "certificate")]
+pub use domain::certificate::profile::{CertificateProfile, InstanceScope, Purpose};
+#[cfg(feature = "certificate")]
+pub use domain::certificate::status::CertificateFacts;
+
 #[cfg(feature = "controller")]
 pub use controller::{run, Error};
 #[cfg(feature = "controller")]
@@ -53,4 +62,3 @@ pub use stateful::{
     ShardSplitPolicy, DEFAULT_CPU_REQUEST, DEFAULT_MEMORY_REQUEST,
     DEFAULT_SHARD_SPLIT_THRESHOLD_BYTES,
 };
-// CODEGEN-END

@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-facade" tracker="#3110" reason="Name the certificate lifecycle's public surface and the layering that keeps its correctness independent of any particular certificate authority."
 //! Short-lived certificates, reconciled.
 //!
 //! Serving TLS and Raft peer mTLS both need a leaf that expires in hours, gets
@@ -33,18 +32,65 @@
 //! expiry an operational event, which is the thing short-lived certificates
 //! exist to stop being.
 
-pub mod digest;
-pub mod ephemeral;
-pub mod issuer;
-pub mod kubernetes_store;
-pub mod profile;
-pub mod projection;
-pub mod reconcile;
-pub mod state;
-pub mod status;
+pub mod digest {
+    pub use crate::domain::certificate::digest::hex_sha256;
+}
+pub mod ephemeral {
+    pub use crate::infrastructure::certificate::ephemeral::{instant, EphemeralIssuer};
+}
+pub mod issuer {
+    pub use crate::domain::certificate::issuer::{
+        IssuanceRequest, IssuedMaterial, Issuer, IssuerError, IssuerId, PrivateKey,
+    };
+}
+pub mod kubernetes_store {
+    pub use crate::infrastructure::certificate::kubernetes_store::{
+        classify_kube_error, prepare_ssa_patch, KubernetesSecretStore, KubernetesStoreError,
+        FIELD_MANAGER, LIFECYCLE_ANNOTATION_KEYS, LIFECYCLE_DATA_KEYS, LIFECYCLE_LABEL_KEYS,
+        RBAC_VERBS, REQUIRED_RBAC_VERBS,
+    };
+}
+pub mod profile {
+    pub use crate::domain::certificate::profile::{
+        CertificateIdentity, CertificateProfile, ExtendedUsage, InstanceScope, ProfileError,
+        Purpose, MAX_LIFETIME_SECS, MIN_LIFETIME_SECS, MIN_RENEW_BEFORE_SECS,
+    };
+}
+pub mod projection {
+    pub use crate::domain::certificate::projection::{
+        Owner, ProjectedState, TrustBundle, CERT_KEY, IDENTITY_DIGEST_ANNOTATION,
+        LEAF_ISSUER_ANNOTATION, PRIVATE_KEY_KEY, TRUST_BUNDLE_ANNOTATION, TRUST_BUNDLE_KEY,
+    };
+    pub use crate::infrastructure::certificate::secret_layout::{
+        material_secret, parse_leaf, read_state, trust_bundle_secret, LeafFacts,
+    };
+}
+pub mod reconcile {
+    pub use crate::application::certificate::reconcile::{
+        Outcome, ReconcileError, Reconciler, RuntimeReport, PROJECTED_KEYS,
+    };
+    pub use crate::domain::certificate::secret_store::{
+        SecretStore, StoreError, StoreErrorKind, StoredSecret,
+    };
+    pub use crate::infrastructure::certificate::memory_store::MemoryStore;
+}
+pub mod state {
+    pub use crate::domain::certificate::state::{
+        next_action, renew_at, retry_after, Action, Desired, IssueReason, Observed, ObservedLeaf,
+    };
+}
+pub mod status {
+    pub use crate::domain::certificate::status::{
+        redact, CertificateFacts, READY_CONDITION, ROTATING_CONDITION,
+    };
+}
 
 #[cfg(feature = "gcp-cas-client")]
-pub mod cas;
+pub mod cas {
+    pub use crate::infrastructure::certificate::cas::{
+        AccessTokenSource, CaPool, CasIssuer, GkeMetadataTokenSource, WorkloadIdentityTokenSource,
+    };
+}
 
 pub use ephemeral::EphemeralIssuer;
 pub use issuer::{IssuanceRequest, IssuedMaterial, Issuer, IssuerError, IssuerId, PrivateKey};
@@ -69,4 +115,3 @@ pub use status::{redact, CertificateFacts, READY_CONDITION, ROTATING_CONDITION};
 pub use cas::{
     AccessTokenSource, CaPool, CasIssuer, GkeMetadataTokenSource, WorkloadIdentityTokenSource,
 };
-// HANDWRITE-END

@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-digest" tracker="#3110" reason="Own the one hashing convention the lifecycle compares state by, so a fingerprint written by the projector and a fingerprint read back by the state machine cannot disagree about encoding."
 //! The one hashing convention this lifecycle compares state by.
 //!
 //! Fingerprints are load-bearing: the state machine decides whether the leaf on
@@ -38,4 +37,3 @@ mod tests {
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 }
-// HANDWRITE-END

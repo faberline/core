@@ -1,4 +1,3 @@
-// HANDWRITE-BEGIN gap="missing-generator:logic:certificate-issuer" tracker="#3110" reason="Own the issuer-neutral request/response boundary and the in-memory keypair+CSR construction, so the CA integration is one replaceable implementation rather than a shape the rest of the lifecycle is written around."
 //! The boundary between "this lifecycle" and "whatever signs certificates".
 //!
 //! Two things live here. First, the [`Issuer`] trait: one method, one request,
@@ -333,4 +332,3 @@ mod tests {
         assert_ne!(a, b, "renewal must not reuse the key it is replacing");
     }
 }
-// HANDWRITE-END
