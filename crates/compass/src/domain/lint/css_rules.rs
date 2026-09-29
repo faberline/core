@@ -1,7 +1,7 @@
-// CODEGEN-BEGIN
 //! Extended CSS lint rules (CSS006 - CSS010)
 //!
 //! Split from css.rs to keep files under 500 lines.
+
 
 use crate::syntax::ParsedFile;
 use crate::diagnostic::{Diagnostic, DiagnosticCategory, DiagnosticSeverity, Range};
@@ -290,4 +290,3 @@ fn has_property_in_block(
     }
     false
 }
-// CODEGEN-END

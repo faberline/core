@@ -1,7 +1,7 @@
-// CODEGEN-BEGIN
 //! Extended HTML lint rules (HTML006 - HTML011)
 //!
 //! Split from html.rs to keep files under 500 lines.
+
 
 use crate::syntax::ParsedFile;
 use crate::diagnostic::{Diagnostic, DiagnosticCategory, Range};
@@ -207,4 +207,3 @@ fn strip_quotes(s: &str) -> &str {
         s
     }
 }
-// CODEGEN-END
