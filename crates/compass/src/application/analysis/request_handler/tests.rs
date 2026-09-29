@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Tests for the Argus daemon server
 //!
 //! These tests cover:
@@ -11,8 +10,8 @@ use std::path::PathBuf;
 use crate::syntax::{Language, MultiParser};
 use crate::type_inference::{build_semantic_model, SemanticModel, SemanticSymbolKind, TypeInfo};
 
-use super::handler::RequestHandler;
-use super::protocol::*;
+use super::RequestHandler;
+use crate::application::daemon::protocol::*;
 
 // =============================================================================
 // SemanticModel Accuracy Tests
@@ -309,4 +308,3 @@ fn build_python_model(code: &str) -> SemanticModel {
     let parsed = parser.parse(code, Language::Python).unwrap();
     build_semantic_model(&parsed, code, PathBuf::from("test.py"))
 }
-// CODEGEN-END

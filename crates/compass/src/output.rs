@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Output formatters for analysis results.
 //!
 //! Post lens-dissolution location for output modules.
@@ -12,4 +11,3 @@ pub mod reporter;
 pub use agent::AgentOutputBuilder;
 pub use agent_types::{AgentIssue, AgentOutput, AgentStats, SymbolDef};
 pub use reporter::{OutputFormat, Reporter};
-// CODEGEN-END

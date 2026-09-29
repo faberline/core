@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Argus Daemon Server
 //!
 //! Provides a long-running daemon for code analysis with:
@@ -14,9 +13,6 @@ pub mod incremental;
 pub mod protocol;
 pub mod watch_bridge;
 
-#[cfg(test)]
-mod tests;
-
 pub use daemon::{ArgusDaemon, DaemonClient, DaemonConfig};
 pub use handler::RequestHandler;
 pub use incremental::{
@@ -29,4 +25,3 @@ pub use watch_bridge::{
     spawn_watch_bridge, AsyncWatchBridgeBuilder, BridgeEvent, WatchBridge, WatchBridgeConfig,
     WatchBridgeHandle,
 };
-// CODEGEN-END
