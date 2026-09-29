@@ -1,8 +1,8 @@
-// CODEGEN-BEGIN
 //! Tests for Go type inference (go.rs)
 
 use super::go::*;
-use crate::syntax::{Language, MultiParser};
+use crate::domain::syntax::language::Language;
+use crate::infrastructure::syntax::multi_parser::MultiParser;
 
 fn infer_from_source(source: &str) -> GoTypeInference {
     let mut parser = MultiParser::new().unwrap();
@@ -248,4 +248,3 @@ type Circle struct {
         other => panic!("expected Struct, got {:?}", other),
     }
 }
-// CODEGEN-END

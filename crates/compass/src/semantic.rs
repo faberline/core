@@ -1,13 +1,9 @@
-// CODEGEN-BEGIN
 //! Advanced code analysis
 
 pub mod pdg;
 pub mod scope;
 pub mod symbols;
 pub mod types;
-
-#[cfg(test)]
-mod tests;
 
 pub use pdg::{
     detect_taint_sinks,
@@ -44,4 +40,3 @@ pub use scope::{Symbol as ScopeSymbol, SymbolKind as ScopeSymbolKind};
 pub use symbols::{
     Symbol, SymbolId, SymbolKind, SymbolReference, SymbolTable, SymbolTableBuilder, TypeInfo,
 };
-// CODEGEN-END

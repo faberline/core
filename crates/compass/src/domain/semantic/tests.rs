@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Tests for error recovery in semantic analysis
 //!
 //! These tests verify that:
@@ -6,7 +5,8 @@
 //! 2. The symbol table is partially constructed despite errors
 //! 3. Type inference handles error nodes gracefully
 
-use crate::syntax::{Language, MultiParser};
+use crate::domain::syntax::language::Language;
+use crate::infrastructure::syntax::multi_parser::MultiParser;
 use crate::type_inference::TypeInferencer;
 
 use super::symbols::SymbolTableBuilder;
@@ -273,4 +273,3 @@ def valid():
     // Just test that parsing doesn't crash
     assert!(parsed.is_some());
 }
-// CODEGEN-END

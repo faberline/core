@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! JavaScript symbol extraction
 //!
 //! JavaScript is a subset of TypeScript, so we delegate entirely
@@ -7,4 +6,3 @@
 //!
 //! This module exists to make the delegation explicit and allow
 //! future JS-specific overrides if needed.
-// CODEGEN-END
