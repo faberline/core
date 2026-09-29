@@ -1,7 +1,7 @@
-// CODEGEN-BEGIN
 //! Tests for type narrowing
 
 use super::*;
+use crate::domain::narrowing::condition::negate_condition;
 
 #[test]
 fn test_is_none_narrowing() {
@@ -258,4 +258,3 @@ fn test_isinstance_tuple_narrowing() {
         _ => panic!("Expected Union type, got {:?}", narrowed),
     }
 }
-// CODEGEN-END

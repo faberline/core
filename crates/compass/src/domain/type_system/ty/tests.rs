@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Tests for type definitions
 
 use super::*;
@@ -394,4 +393,3 @@ fn test_typeis_helpers() {
     // Non-TypeIs returns false
     assert!(!Type::Str.is_type_is());
 }
-// CODEGEN-END

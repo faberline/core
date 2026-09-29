@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Type system for Argus
 //!
 //! This module provides type inference and checking for Python, TypeScript, and Rust.
@@ -14,7 +13,7 @@ mod config;
 mod deep_inference;
 mod env;
 mod frameworks;
-mod imports;
+pub(crate) mod imports;
 mod incremental;
 mod infer;
 mod model;
@@ -133,4 +132,3 @@ pub use ts_types::{
     TsEnumValue, TsInterface, TsMappedType, TsProperty, TsTemplateLiteralType, TsTypeAlias,
     TsTypeContext, TsTypeParam, Visibility,
 };
-// CODEGEN-END

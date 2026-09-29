@@ -1,4 +1,3 @@
-// CODEGEN-BEGIN
 //! Tests for type checking
 
 use super::*;
@@ -300,4 +299,3 @@ make_sound(d)
         "Should allow subclass assignment to parent type"
     );
 }
-// CODEGEN-END
