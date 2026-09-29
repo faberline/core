@@ -24,9 +24,11 @@ pub mod checker;
 pub mod core;
 // generate/ module moved to sdd crate (consolidate-codegen)
 pub mod diagnostic;
+mod domain;
 pub mod format;
 pub mod gen;
 pub mod graph;
+mod infrastructure;
 pub mod lens_error;
 pub mod lint;
 pub mod lsp;

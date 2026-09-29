@@ -3,7 +3,7 @@
 //!
 //! This module provides type inference and checking for Python, TypeScript, and Rust.
 
-mod annotation;
+pub(crate) mod annotation;
 mod builtins;
 mod cache;
 mod cfg_narrow;
