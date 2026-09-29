@@ -43,6 +43,8 @@ pub mod syntax;
 pub mod type_inference;
 pub mod watch;
 
+mod domain;
+
 // Re-export commonly used types (matches the surface previously exposed by sdd)
 pub use checker::{check_paths, check_paths_with_propagation, FileResult, LintConfig};
 pub use core::{ArgusConfig, LanguageConfig};
