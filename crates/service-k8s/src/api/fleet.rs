@@ -10,8 +10,8 @@ use serde_json::json;
 use crate::api::crd::normalize_unsigned_integer_formats;
 use crate::domain::condition::{self, Condition, ConditionFact, ConditionStatus};
 use crate::domain::fleet::{
-    aggregate_fleet_condition, AdoptionPolicy, FleetEntry, FleetEntryStatus, FleetTarget,
-    PrunePolicy,
+    aggregate_fleet_condition, validate_cluster_registry, AdoptionPolicy, FleetEntry,
+    FleetEntryStatus, FleetPlanError, FleetTarget, PrunePolicy,
 };
 
 /// One instance of a Fleet: where it runs, its optional name and its spec.
@@ -46,6 +46,30 @@ impl Default for FleetRollout {
     }
 }
 
+/// A remote cluster that the entries of a Fleet can name in `target.cluster`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetClusterSpec {
+    /// Name that an entry uses in `target.cluster`.
+    pub name: String,
+    /// API endpoint URL of the cluster.
+    pub server: String,
+    /// Certificate authority of the endpoint, as base64 PEM. Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_authority_data: Option<String>,
+    /// Where the credential for the cluster comes from.
+    #[serde(default)]
+    pub credential: FleetClusterCredential,
+}
+
+/// Source of the credential that a Fleet uses to reach a remote cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FleetClusterCredential {
+    /// The workload identity of the controller pod.
+    #[default]
+    WorkloadIdentity,
+}
+
 /// Desired state of a Fleet of child objects of one kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +85,9 @@ pub struct FleetSpec<S> {
     /// What happens to unowned objects that match a desired instance.
     #[serde(default)]
     pub adoption: AdoptionPolicy,
+    /// Remote clusters that instances may name in `target.cluster`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<FleetClusterSpec>,
 }
 
 impl<S: Serialize> FleetSpec<S> {
@@ -78,6 +105,24 @@ impl<S: Serialize> FleetSpec<S> {
                 })
             })
             .collect()
+    }
+
+    /// Check that every instance outside the control-plane cluster names a registered cluster.
+    ///
+    /// The check reads only the targets and names of the instances, so it cannot
+    /// fail to serialize a spec.
+    pub fn validate_clusters(&self) -> Result<(), FleetPlanError> {
+        let names: Vec<&str> = self.clusters.iter().map(|c| c.name.as_str()).collect();
+        let entries: Vec<FleetEntry> = self
+            .instances
+            .iter()
+            .map(|instance| FleetEntry {
+                target: instance.target.clone(),
+                name: instance.name.clone(),
+                spec: serde_json::Value::Null,
+            })
+            .collect();
+        validate_cluster_registry(&names, &entries)
     }
 }
 

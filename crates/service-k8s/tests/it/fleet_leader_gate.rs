@@ -91,6 +91,7 @@ fn spec() -> FleetSpec<serde_json::Value> {
         rollout: FleetRollout { max_concurrent: 1 },
         prune: PrunePolicy::Retain,
         adoption: AdoptionPolicy::Refuse,
+        clusters: Vec::new(),
     }
 }
 

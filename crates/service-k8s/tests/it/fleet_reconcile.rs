@@ -93,6 +93,7 @@ fn fleet(
         rollout: FleetRollout { max_concurrent: 1 },
         prune,
         adoption,
+        clusters: Vec::new(),
     }
 }
 
@@ -129,6 +130,80 @@ fn run(
 
 fn phases(report: &service_k8s::FleetPassReport) -> Vec<FleetEntryPhase> {
     report.status.entries.iter().map(|e| e.phase).collect()
+}
+
+/// A cluster port that fails the test on any call.
+struct PanicCluster;
+
+impl FleetCluster for PanicCluster {
+    fn observed(
+        &mut self,
+        _owner: &str,
+        _keys: &[ChildKey],
+    ) -> Result<Vec<ObservedChild>, FleetClusterError> {
+        panic!("observed must not be called")
+    }
+
+    fn apply(
+        &mut self,
+        _key: &ChildKey,
+        _spec: &serde_json::Value,
+        _desired_hash: &str,
+        _owner: &str,
+        _manager: &str,
+    ) -> Result<(), FleetClusterError> {
+        panic!("apply must not be called")
+    }
+
+    fn adopt(
+        &mut self,
+        _key: &ChildKey,
+        _desired_hash: &str,
+        _owner: &str,
+    ) -> Result<(), FleetClusterError> {
+        panic!("adopt must not be called")
+    }
+
+    fn delete(&mut self, _key: &ChildKey) -> Result<(), FleetClusterError> {
+        panic!("delete must not be called")
+    }
+
+    fn is_ready(&mut self, _key: &ChildKey) -> Result<bool, FleetClusterError> {
+        panic!("is_ready must not be called")
+    }
+}
+
+#[test]
+fn reconcile_stops_before_any_cluster_call_on_unknown_cluster() {
+    let mut cluster = PanicCluster;
+    let spec = FleetSpec {
+        instances: vec![FleetInstance {
+            target: FleetTarget::new(Some("uat-1".into()), "tenant-a"),
+            name: Some("a".into()),
+            spec: json!({"replicas": 1}),
+        }],
+        rollout: FleetRollout { max_concurrent: 1 },
+        prune: PrunePolicy::Retain,
+        adoption: AdoptionPolicy::Refuse,
+        clusters: Vec::new(),
+    };
+
+    let err = reconcile_fleet_once(
+        &mut cluster,
+        &spec,
+        &kind(),
+        "fleet-a",
+        "faberline-fleet",
+        &[],
+        1,
+        "2026-01-01T00:00:00Z",
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        err,
+        FleetPassError::Plan(FleetPlanError::UnknownCluster("uat-1".into()))
+    );
 }
 
 #[test]
