@@ -9,4 +9,10 @@ use super::ChildKey;
 pub enum FleetPlanError {
     #[error("duplicate desired target: {0}")]
     DuplicateTarget(ChildKey),
+    #[error("duplicate cluster name: {0}")]
+    DuplicateCluster(String),
+    #[error("cluster name is reserved: {0}")]
+    ReservedClusterName(String),
+    #[error("entry targets a cluster that is not in the registry: {0}")]
+    UnknownCluster(String),
 }

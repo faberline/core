@@ -160,6 +160,7 @@ pub fn reconcile_fleet_once<S: Serialize>(
         .entries()
         .map_err(|err| FleetPassError::Render(err.to_string()))?;
     reject_duplicate_targets(&entries, &kind.api_version, &kind.kind, &kind.default_name)?;
+    spec.validate_clusters()?;
 
     let mut rendered: Vec<(ChildKey, serde_json::Value, String)> =
         Vec::with_capacity(entries.len());

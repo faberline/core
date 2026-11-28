@@ -48,6 +48,7 @@ fn one_engine_shape_serves_two_child_kinds() {
         rollout: FleetRollout::default(),
         prune: PrunePolicy::default(),
         adoption: AdoptionPolicy::default(),
+        clusters: Vec::new(),
     };
     let spec_b = FleetSpec::<DummyB> {
         instances: vec![FleetInstance {
@@ -58,6 +59,7 @@ fn one_engine_shape_serves_two_child_kinds() {
         rollout: FleetRollout::default(),
         prune: PrunePolicy::default(),
         adoption: AdoptionPolicy::default(),
+        clusters: Vec::new(),
     };
 
     let entries_a = spec_a.entries().unwrap();

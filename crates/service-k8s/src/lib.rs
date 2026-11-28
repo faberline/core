@@ -26,7 +26,10 @@ pub use api::certificate;
 pub use api::controller;
 pub use api::crd;
 #[cfg(feature = "controller")]
-pub use api::fleet::{fleet_crd_schema_hint, FleetInstance, FleetRollout, FleetSpec, FleetStatus};
+pub use api::fleet::{
+    fleet_crd_schema_hint, FleetClusterCredential, FleetClusterSpec, FleetInstance, FleetRollout,
+    FleetSpec, FleetStatus,
+};
 #[cfg(feature = "controller")]
 pub use api::lease;
 pub use api::lifecycle;
@@ -93,9 +96,9 @@ pub use domain::fleet;
 #[cfg(feature = "controller")]
 pub use domain::fleet::{
     aggregate_fleet_condition, canonicalize_json, desired_hash, plan_fleet, plan_rollout_order,
-    reject_duplicate_targets, AdoptionPolicy, ChildKey, DesiredChild, FleetAction, FleetAggregate,
-    FleetEntry, FleetEntryPhase, FleetEntryStatus, FleetPlan, FleetPlanError, FleetTarget,
-    ObservedChild, Ownership, PrunePolicy, RolloutState,
+    reject_duplicate_targets, validate_cluster_registry, AdoptionPolicy, ChildKey, DesiredChild,
+    FleetAction, FleetAggregate, FleetEntry, FleetEntryPhase, FleetEntryStatus, FleetPlan,
+    FleetPlanError, FleetTarget, ObservedChild, Ownership, PrunePolicy, RolloutState,
 };
 #[cfg(feature = "controller")]
 pub use domain::leadership::Election;
