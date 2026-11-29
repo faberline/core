@@ -177,7 +177,7 @@ impl Shared {
         let before = std::mem::replace(&mut *self.last_view.lock().unwrap(), after);
         let list = transitions::transitions(before, after);
         if !list.is_empty() {
-            transitions::log_transitions(self.id, self.group_id.as_str(), &list);
+            transitions::log_transitions(self.id, self.group_id.as_str(), &list, self.cfg.tick());
         }
     }
 

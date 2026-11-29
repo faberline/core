@@ -19,6 +19,7 @@ mod step;
 use std::collections::{HashMap, HashSet};
 
 use super::conf_state::ConfState;
+use super::election_reason::ElectionReason;
 use super::entry::RaftEntry;
 use super::ids::{Index, NodeId, Term};
 use super::membership::Membership;
@@ -65,6 +66,14 @@ pub struct RaftNode {
     heartbeat_elapsed: u64,
     /// Last known leader for this term (drives producer redirect-to-leader).
     leader_id: Option<NodeId>,
+    /// Ticks since the last valid leader message (reset on Append or InstallSnapshot).
+    leader_silence: u64,
+    /// Whether a valid leader message was ever heard.
+    leader_heard: bool,
+    /// Reason of the last election this node started.
+    election_reason: Option<ElectionReason>,
+    /// Value of `leader_silence` when the last election started.
+    election_silence: u64,
 
     // leadership transfer
     transfer_in_flight: Option<NodeId>,
@@ -123,6 +132,10 @@ impl RaftNode {
             election_timeout: base_election_timeout_ticks(id),
             heartbeat_elapsed: 0,
             leader_id: None,
+            leader_silence: 0,
+            leader_heard: false,
+            election_reason: None,
+            election_silence: 0,
             transfer_in_flight: None,
             transfer_elapsed: 0,
             leader_noop: false,

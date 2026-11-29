@@ -80,6 +80,8 @@ impl RaftNode {
         }
         self.step_down(req.term);
         self.leader_id = Some(req.leader);
+        self.leader_silence = 0;
+        self.leader_heard = true;
         let accepted = if req.snapshot_index < self.snapshot_index {
             // A later state-machine snapshot supersedes this request.
             true

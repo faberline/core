@@ -73,6 +73,8 @@ impl RaftNode {
         // Valid leader for this (or a newer) term: become its follower.
         self.step_down(req.term);
         self.leader_id = Some(leader);
+        self.leader_silence = 0;
+        self.leader_heard = true;
 
         // Log matching: the entry preceding the new ones must agree. Anything at
         // or below our snapshot point is implicitly matched.
