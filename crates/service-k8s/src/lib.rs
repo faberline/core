@@ -52,7 +52,8 @@ pub use app::operator::{run, run_in_namespaces};
 pub use application::certificate::reconcile::Reconciler;
 #[cfg(feature = "controller")]
 pub use application::fleet::{
-    reconcile_fleet_once, reconcile_fleet_under, FleetChildKind, FleetCluster, FleetClusterError,
+    reconcile_fleet_clusters, reconcile_fleet_clusters_under, reconcile_fleet_once,
+    reconcile_fleet_under, FleetChildKind, FleetCluster, FleetClusterError, FleetClusters,
     FleetEntryResult, FleetPassError, FleetPassOutcome, FleetPassReport, FleetService,
 };
 #[cfg(feature = "controller")]
