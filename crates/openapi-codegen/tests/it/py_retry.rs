@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openapi_codegen::{generate, GenOptions, Lang, PythonTarget, TargetProfile};
+use openapi_codegen::{
+    generate, generate_with_auth, FileBearerAuth, FileBearerScheme, GenOptions, GenerationAuth,
+    Lang, ManagedAuth, PythonTarget, TargetProfile,
+};
 
 const SPEC: &str = r##"{
   "openapi": "3.1.0",
@@ -571,4 +574,324 @@ fn generated_python_client_retry_after() {
         "Retry-After Python contract stdout"
     );
     fs::remove_dir_all(root).expect("remove Retry-After Python temp directory");
+}
+
+/// The 401 contract. A client with a token source sends a safe-read call, or a
+/// keyed write, one more time after a 401, with a fresh token.
+const REFRESH_SCRIPT: &str = r##"import asyncio, pathlib, signal, sys, types
+signal.alarm(60)
+root = pathlib.Path(sys.argv[1]); mode = sys.argv[2]
+token = pathlib.Path(sys.argv[3]); ca = pathlib.Path(sys.argv[4])
+sys.path.insert(0, str(root))
+from generated_api import AsyncClient, Client
+from generated_api.client import CancelledError, DeadlineExceededError, RetryPolicy
+
+TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+real_read_text = pathlib.Path.read_text
+state = {"token": "old"}
+def fake_read_text(self, *args, **kwargs):
+    if str(self) == TOKEN_PATH:
+        if state["token"] is None:
+            raise FileNotFoundError(TOKEN_PATH)
+        return state["token"]
+    return real_read_text(self, *args, **kwargs)
+if mode == "managed":
+    pathlib.Path.read_text = fake_read_text
+
+def set_token(value):
+    if mode == "managed":
+        state["token"] = value
+    else:
+        token.write_text(value + "\n", encoding="utf-8")
+
+if mode == "managed":
+    BASE = "https://svc.example.internal"
+elif mode == "file_bearer":
+    BASE = "http://lumen.apps.svc.cluster.local:7373"
+else:
+    BASE = "http://x.example.internal"
+
+class StatusError(Exception):
+    def __init__(self, status):
+        super().__init__("HTTP %d" % status)
+        self.response = types.SimpleNamespace(status_code=status, headers={})
+
+class Resp:
+    def __init__(self, status): self.status = status
+    def raise_for_status(self):
+        if self.status >= 400: raise StatusError(self.status)
+    def json(self): return {"ok": True}
+
+class Script:
+    """One outcome per call: an int is a status, an exception is raised. The last outcome repeats."""
+    def __init__(self, *plan, on_401=None):
+        self.plan = list(plan); self.on_401 = on_401
+        self.calls = 0; self.auths = []; self.timeouts = []
+    def _next(self, headers, timeout):
+        outcome = self.plan[min(self.calls, len(self.plan) - 1)]
+        self.calls += 1
+        self.auths.append(headers.get("Authorization")); self.timeouts.append(timeout)
+        if isinstance(outcome, BaseException): raise outcome
+        if outcome == 401 and self.on_401: self.on_401()
+        return Resp(outcome)
+    def request(self, method, url, *, params, headers, json=None, data=None, content=None, timeout=None):
+        return self._next(headers, timeout)
+
+class AsyncScript(Script):
+    async def request(self, method, url, *, params, headers, json=None, data=None, content=None, timeout=None):
+        return self._next(headers, timeout)
+
+NOSLEEP = lambda s: None
+POLICY = RetryPolicy(max_attempts=3, jitter=0.0, sleep=NOSLEEP)
+OK = {"ok": True}
+
+def mk(kind, *plan, on_401=None):
+    return (AsyncScript if kind == "async" else Script)(*plan, on_401=on_401)
+
+def new_client(kind, script, **kw):
+    extra = {"ca_path": str(ca)} if mode == "managed" else {}
+    if kind == "sync":
+        return Client(BASE, client=script, **extra, **kw)
+    return AsyncClient(BASE, client=script, **extra, **kw)
+
+def call(kind, client, name, **kw):
+    method = getattr(client, name)
+    return method(**kw) if kind == "sync" else asyncio.run(method(**kw))
+
+def expect(exc_type, fn):
+    try:
+        fn()
+    except exc_type as exc:
+        return exc
+    raise AssertionError("expected %s" % exc_type.__name__)
+
+for kind in ("sync", "async"):
+    # 9. the plain client has no token source: a 401 is sent once
+    if mode == "plain":
+        s = mk(kind, 401)
+        exc = expect(StatusError, lambda: call(kind, new_client(kind, s), "read_thing"))
+        assert exc.response.status_code == 401 and s.calls == 1, (kind, s.calls)
+        s = mk(kind, 401)
+        exc = expect(StatusError, lambda: call(kind, new_client(kind, s, retry=POLICY), "read_thing"))
+        assert exc.response.status_code == 401 and s.calls == 1, (kind, s.calls)
+        continue
+
+    # 1. a 401, then a success with the fresh token
+    set_token("old")
+    s = mk(kind, 401, 200, on_401=lambda: set_token("new"))
+    assert call(kind, new_client(kind, s), "read_thing") == OK, kind
+    assert s.calls == 2 and s.auths == ["Bearer old", "Bearer new"], (kind, s.auths)
+
+    # 1b. the same with a retry policy
+    set_token("old")
+    s = mk(kind, 401, 200, on_401=lambda: set_token("new"))
+    assert call(kind, new_client(kind, s, retry=POLICY), "read_thing") == OK, kind
+    assert s.calls == 2 and s.auths == ["Bearer old", "Bearer new"], (kind, s.auths)
+
+    # 2. two 401s in a row: the second one is returned, exactly two requests
+    set_token("old")
+    s = mk(kind, 401)
+    exc = expect(StatusError, lambda: call(kind, new_client(kind, s), "read_thing"))
+    assert exc.response.status_code == 401 and s.calls == 2, (kind, s.calls)
+    s = mk(kind, 401)
+    exc = expect(StatusError, lambda: call(kind, new_client(kind, s, retry=POLICY), "read_thing"))
+    assert exc.response.status_code == 401 and s.calls == 2, (kind, s.calls)
+
+    # 3a. a write without an Idempotency-Key is sent once
+    set_token("old")
+    s = mk(kind, 401)
+    exc = expect(StatusError, lambda: call(kind, new_client(kind, s), "write_thing"))
+    assert exc.response.status_code == 401 and s.calls == 1, (kind, s.calls)
+
+    # 3b. a keyed write is sent again with the fresh token
+    set_token("old")
+    s = mk(kind, 401, 200, on_401=lambda: set_token("new"))
+    client = new_client(kind, s, default_headers={"Idempotency-Key": "k1"})
+    assert call(kind, client, "write_thing") == OK, kind
+    assert s.calls == 2 and s.auths == ["Bearer old", "Bearer new"], (kind, s.auths)
+
+    # 3c. an empty Idempotency-Key is no key: sent once
+    set_token("old")
+    s = mk(kind, 401)
+    client = new_client(kind, s, default_headers={"Idempotency-Key": ""})
+    exc = expect(StatusError, lambda: call(kind, client, "write_thing"))
+    assert exc.response.status_code == 401 and s.calls == 1, (kind, s.calls)
+
+    # 3d. a non-retryable operation and an operation with no class are sent once
+    for name in ("mutate_thing", "plain_thing"):
+        set_token("old")
+        s = mk(kind, 401)
+        exc = expect(StatusError, lambda: call(kind, new_client(kind, s), name))
+        assert exc.response.status_code == 401 and s.calls == 1, (kind, name, s.calls)
+
+    # 4a. a timeout is a deadline, with no re-send
+    set_token("old")
+    s = mk(kind, TimeoutError())
+    expect(DeadlineExceededError, lambda: call(kind, new_client(kind, s), "read_thing", timeout=0.1))
+    assert s.calls == 1, (kind, s.calls)
+
+    # 4b. no time is left for the re-send: deadline, one request
+    now = [0.0]
+    set_token("old")
+    s = mk(kind, 401, 200, on_401=lambda: now.__setitem__(0, 1000.0))
+    pol = RetryPolicy(clock=lambda: now[0], jitter=0.0, sleep=NOSLEEP)
+    expect(DeadlineExceededError, lambda: call(kind, new_client(kind, s, retry=pol), "read_thing", timeout=0.5))
+    assert s.calls == 1, (kind, s.calls)
+
+    # 4c. the re-send gets the time left before the deadline
+    now = [0.0]
+    set_token("old")
+    s = mk(kind, 401, 200, on_401=lambda: now.__setitem__(0, 4.0))
+    pol = RetryPolicy(clock=lambda: now[0], jitter=0.0, sleep=NOSLEEP)
+    assert call(kind, new_client(kind, s, retry=pol), "read_thing", timeout=10.0) == OK, kind
+    assert s.calls == 2 and s.timeouts == [10.0, 6.0], (kind, s.timeouts)
+    assert s.auths == ["Bearer old", "Bearer old"], (kind, s.auths)
+
+    # 5. a fixed Authorization header is no token source: no re-send
+    if mode == "file_bearer":
+        set_token("old")
+        s = mk(kind, 401)
+        client = new_client(kind, s, default_headers={"Authorization": "Bearer fixed"})
+        expect(StatusError, lambda: call(kind, client, "read_thing"))
+        assert s.calls == 1 and s.auths == ["Bearer fixed"], (kind, s.auths)
+        # a base URL that is not eligible has no token source either
+        s = mk(kind, 401)
+        client = (Client if kind == "sync" else AsyncClient)("http://x.example.internal", client=s)
+        expect(StatusError, lambda: call(kind, client, "read_thing"))
+        assert s.calls == 1, (kind, s.calls)
+
+    # 6. a 404 is not retried
+    set_token("old")
+    s = mk(kind, 404)
+    expect(StatusError, lambda: call(kind, new_client(kind, s), "read_thing"))
+    assert s.calls == 1, (kind, s.calls)
+
+    # 7. the 5xx retry is unchanged
+    set_token("old")
+    s = mk(kind, 503, 503, 200)
+    assert call(kind, new_client(kind, s, retry=POLICY), "read_thing") == OK, kind
+    assert s.calls == 3, (kind, s.calls)
+
+    # 10. managed only: an unreadable token on the re-send fails closed
+    if mode == "managed":
+        set_token("old")
+        s = mk(kind, 401, 200, on_401=lambda: state.__setitem__("token", None))
+        exc = expect(ValueError, lambda: call(kind, new_client(kind, s), "read_thing"))
+        assert "managed token" in str(exc) and s.calls == 1, (kind, s.calls)
+
+# 8. async only: a cancel before the re-send ends the call
+async def cancel_case():
+    ev = asyncio.Event()
+    s = mk("async", 401, 200, on_401=ev.set)
+    try:
+        await AsyncClient(BASE, client=s, **({"ca_path": str(ca)} if mode == "managed" else {})).read_thing(cancel_event=ev)
+    except CancelledError:
+        return s.calls
+    raise AssertionError("expected CancelledError")
+
+if mode != "plain":
+    set_token("old")
+    assert asyncio.run(cancel_case()) == 1
+
+print("ok")
+"##;
+
+#[test]
+fn generated_python_client_refresh_on_401() {
+    Command::new("uv")
+        .arg("--version")
+        .output()
+        .expect("uv is required for the Python 401 contract");
+
+    let target_opts = opts().with_target(TargetProfile::Python(PythonTarget::Py311));
+
+    let fb_root = temp_dir("refresh-fb");
+    let fb_auth = GenerationAuth::new(
+        Some(
+            FileBearerAuth::new(
+                fb_root.join("token"),
+                ".svc.cluster.local",
+                [FileBearerScheme::Http, FileBearerScheme::Https],
+            )
+            .expect("valid file bearer contract"),
+        ),
+        None,
+    )
+    .expect("valid auth selection");
+    let fb_out = generate_with_auth(SPEC, &target_opts, &fb_auth)
+        .expect("generate file bearer Python client");
+    fb_out
+        .write_to_dir(&fb_root.join("generated_api"))
+        .expect("write file bearer output");
+
+    let managed_root = temp_dir("refresh-managed");
+    let managed_auth = GenerationAuth::new(
+        None,
+        Some(
+            ManagedAuth::new(managed_root.join("ca.pem"), [FileBearerScheme::Https])
+                .expect("valid managed contract"),
+        ),
+    )
+    .expect("valid auth selection");
+    let managed_out = generate_with_auth(SPEC, &target_opts, &managed_auth)
+        .expect("generate managed Python client");
+    managed_out
+        .write_to_dir(&managed_root.join("generated_api"))
+        .expect("write managed output");
+    fs::write(
+        managed_root.join("ca.pem"),
+        "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write managed CA");
+
+    let plain_root = temp_dir("refresh-plain");
+    let plain_out = generate(SPEC, &target_opts).expect("generate plain Python client");
+    plain_out
+        .write_to_dir(&plain_root.join("generated_api"))
+        .expect("write plain output");
+
+    let script_root = temp_dir("refresh-script");
+    let script_path = script_root.join("refresh.py");
+    fs::write(&script_path, REFRESH_SCRIPT).expect("write refresh Python contract");
+
+    for (mode, root) in [
+        ("file_bearer", &fb_root),
+        ("managed", &managed_root),
+        ("plain", &plain_root),
+    ] {
+        let run = Command::new("uv")
+            .arg("run")
+            .arg("--quiet")
+            .arg("--no-project")
+            .arg("--python")
+            .arg("3.13")
+            .arg("--with")
+            .arg("pydantic==2.12.5")
+            .arg("python")
+            .arg(&script_path)
+            .arg(root)
+            .arg(mode)
+            .arg(root.join("token"))
+            .arg(root.join("ca.pem"))
+            .env("UV_CACHE_DIR", root.join("uv-cache"))
+            .env("PYTHONPYCACHEPREFIX", root.join("pycache"))
+            .output()
+            .expect("spawn uv for the refresh Python contract");
+        assert!(
+            run.status.success(),
+            "{mode}: execute generated refresh Python client: exit {:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "ok",
+            "{mode}: refresh Python contract stdout"
+        );
+    }
+
+    for root in [&fb_root, &managed_root, &plain_root, &script_root] {
+        fs::remove_dir_all(root).expect("remove refresh Python temp directory");
+    }
 }
