@@ -430,13 +430,12 @@ fn retry_loop_is_emitted_only_for_classified_operations() {
     // One transport call per method: the send is never written once per attempt.
     assert_eq!(out.matches("self._client.request(").count(), 8, "{out}");
     assert_eq!(
-        out.matches("time.sleep(_retry_delay(self._retry, _attempt))")
-            .count(),
+        out.matches("_sync_sleep(self._retry, _delay)").count(),
         3,
         "{out}"
     );
     assert_eq!(
-        out.matches("await asyncio.sleep(_retry_delay(self._retry, _attempt))")
+        out.matches("await _async_sleep(self._retry, _delay)")
             .count(),
         3,
         "{out}"
@@ -511,7 +510,14 @@ fn retry_helpers_are_emitted() {
         "_RETRY_STATUSES = frozenset((429, 500, 502, 503, 504))",
         "def _retry_attempts(retry: RetryPolicy | None, retry_class: str, headers: Mapping[str, Any]) -> int:",
         "def _is_retryable(exc: BaseException) -> bool:",
+        "base_delay: float = 0.1",
+        "max_delay: float = 5.0",
+        "jitter: float = 0.2",
+        "def _parse_retry_after(",
+        "def _retry_wait(",
         "import time\n",
+        "import inspect\n",
+        "from email.utils import parsedate_to_datetime\n",
         "Any, Callable, Literal, Mapping, Protocol, Self",
         "from .h2c_runtime import H2CConnectionClosed\n",
     ] {
