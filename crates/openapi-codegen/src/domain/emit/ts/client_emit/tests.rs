@@ -373,15 +373,22 @@ fn managed_runtime_fails_before_transport_on_an_empty_token_or_ca() {
 fn managed_runtime_never_retries_without_the_token() {
     let fetch = emit_managed_runtime(HttpClient::Fetch, &managed());
     assert_eq!(fetch.matches("doFetch(url.toString()").count(), 2);
+    // Three reads: the first attempt, the 401 re-send inside `request`, and `sendNdjson`.
     assert_eq!(
         fetch.matches("await prepareManaged(config, url)").count(),
-        2
+        3
+    );
+    assert!(
+        fetch.contains("authRefresh = false;\n      managed = await prepareManaged(config, url);")
     );
     let axios = emit_managed_runtime(HttpClient::Axios, &managed());
     assert_eq!(axios.matches("instance.request").count(), 2);
     assert_eq!(
         axios.matches("await prepareManaged(config, url)").count(),
-        2
+        3
+    );
+    assert!(
+        axios.contains("authRefresh = false;\n      managed = await prepareManaged(config, url);")
     );
     for runtime in [&fetch, &axios] {
         assert_eq!(

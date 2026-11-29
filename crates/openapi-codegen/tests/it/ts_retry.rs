@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openapi_codegen::{generate, GenOptions, HttpClient, Lang};
+use openapi_codegen::{
+    generate, generate_with_auth, generate_with_file_bearer_auth, FileBearerAuth, FileBearerScheme,
+    GenOptions, GenerationAuth, HttpClient, Lang, ManagedAuth, MANAGED_TOKEN_PATH,
+};
 
 const SPEC: &str = r##"{
   "openapi": "3.1.0",
@@ -605,4 +608,366 @@ fn axios_backend_retry_after() {
         return;
     }
     run_retry_after_contract("axios-after", HttpClient::Axios, true);
+}
+
+/// One 401 re-send with a fresh token (issue #693). `__TRANSPORT__` is `fetch`
+/// or `axios`; `__MODE__` is `file-bearer`, `managed` or `plain`. The Node
+/// script records the `Authorization` value of every call it sends.
+const REFRESH_CONTRACT: &str = r##"import { request, DeadlineExceededError } from "./generated/runtime.ts";
+import { writeFile } from "node:fs/promises";
+
+const [tokenPath, baseUrl] = process.argv.slice(2);
+const transportKind = "__TRANSPORT__";
+const mode = "__MODE__";
+
+const hang = setTimeout(() => {
+  console.error("hang");
+  process.exit(2);
+}, 20000);
+hang.unref();
+
+// `plan[n]` is the status of call n; the last status repeats.
+const state = { plan: [401], calls: [], hangFirst: false, beforeAnswer: null };
+
+async function answer(headers, signal) {
+  const n = state.calls.length;
+  state.calls.push(headers.Authorization ?? null);
+  if (state.beforeAnswer) await state.beforeAnswer(n);
+  if (state.hangFirst && n === 0) {
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+  }
+  return state.plan[Math.min(n, state.plan.length - 1)];
+}
+
+const fakeFetch = async (_url, init) => {
+  const status = await answer(init.headers, init.signal);
+  return { ok: status < 400, status, headers: new Headers(), async json() { return { ok: true }; } };
+};
+const fakeAxios = async (cfg) => {
+  const status = await answer(cfg.headers, cfg.signal);
+  if (status >= 400) throw Object.assign(new Error(`HTTP ${status}`), { response: { status } });
+  return { data: { ok: true } };
+};
+const transport = transportKind === "fetch" ? { fetch: fakeFetch } : { axios: { request: fakeAxios } };
+
+const readArgs = { method: "GET", path: "/read", retryClass: "safe-read" };
+const retryPolicy = (now) => ({ maxAttempts: 3, sleep: async () => {}, delayMs: () => 0, now });
+const fresh = (extra = {}) => ({ baseUrl, ...transport, ...extra });
+const statusOf = (error) => error?.status ?? error?.response?.status;
+
+function reset(plan, options = {}) {
+  state.plan = plan;
+  state.calls = [];
+  state.hangFirst = false;
+  state.beforeAnswer = null;
+  Object.assign(state, options);
+}
+
+async function outcome(promise) {
+  try {
+    return { value: await promise };
+  } catch (error) {
+    return { error };
+  }
+}
+
+function check(label, condition, detail) {
+  if (!condition) throw new Error(`${label}: ${detail}`);
+}
+
+// The token is read before a call is sent. Rewrite it while call 0 is in
+// flight, so the re-send reads the new token and call 0 keeps the old one.
+const rotateOnFirstCall = async (n) => {
+  if (n === 0) await writeFile(tokenPath, "new\n");
+};
+
+async function refreshCases() {
+  // 1. 401 then 200: the re-send carries the new token. Twice: without and with config.retry.
+  for (const retry of [undefined, retryPolicy()]) {
+    await writeFile(tokenPath, "old\n");
+    reset([401, 200], { beforeAnswer: rotateOnFirstCall });
+    const { value, error } = await outcome(request(fresh({ retry }), readArgs));
+    check("1", error === undefined, String(error));
+    check("1", JSON.stringify(value) === '{"ok":true}', JSON.stringify(value));
+    check("1", JSON.stringify(state.calls) === '["Bearer old","Bearer new"]', JSON.stringify(state.calls));
+  }
+
+  // 2. 401 then 401: the second 401 is returned, and exactly two calls arrive. Twice: without and with config.retry.
+  for (const retry of [undefined, retryPolicy()]) {
+    await writeFile(tokenPath, "old\n");
+    reset([401, 401]);
+    const { error } = await outcome(request(fresh({ retry }), readArgs));
+    check("2", error !== undefined && statusOf(error) === 401, String(error));
+    check("2", state.calls.length === 2, JSON.stringify(state.calls));
+  }
+
+  // 3. A write re-sends only with a non-empty Idempotency-Key.
+  const writeArgs = { method: "POST", path: "/write", retryClass: "idempotency-key" };
+  await writeFile(tokenPath, "old\n");
+  reset([401, 200], { beforeAnswer: rotateOnFirstCall });
+  const noKey = await outcome(request(fresh({ retry: retryPolicy() }), writeArgs));
+  check("3a", noKey.error !== undefined && statusOf(noKey.error) === 401, String(noKey.error));
+  check("3a", state.calls.length === 1, JSON.stringify(state.calls));
+  for (const args of [
+    { method: "DELETE", path: "/mutate", retryClass: "non-retryable" },
+    { method: "GET", path: "/plain" },
+  ]) {
+    await writeFile(tokenPath, "old\n");
+    reset([401, 200], { beforeAnswer: rotateOnFirstCall });
+    const other = await outcome(request(fresh({ retry: retryPolicy() }), args));
+    check("3b", other.error !== undefined && statusOf(other.error) === 401, `${args.path}: ${other.error}`);
+    check("3b", state.calls.length === 1, `${args.path}: ${JSON.stringify(state.calls)}`);
+  }
+  await writeFile(tokenPath, "old\n");
+  reset([401, 200], { beforeAnswer: rotateOnFirstCall });
+  const keyed = await outcome(request(fresh({ retry: retryPolicy(), headers: { "Idempotency-Key": "k1" } }), writeArgs));
+  check("3c", keyed.error === undefined, String(keyed.error));
+  check("3c", state.calls.length === 2, JSON.stringify(state.calls));
+
+  // 4a. The deadline ends during the first request: DeadlineExceededError, one call.
+  await writeFile(tokenPath, "old\n");
+  reset([401, 200], { hangFirst: true });
+  const hung = await outcome(request(fresh({ retry: retryPolicy() }), readArgs, { timeoutMs: 100 }));
+  check("4a", hung.error instanceof DeadlineExceededError, String(hung.error));
+  check("4a", state.calls.length === 1, JSON.stringify(state.calls));
+
+  // 4b. The clock is past the deadline when the 401 arrives: no re-send, DeadlineExceededError, one call.
+  let clock = 0;
+  await writeFile(tokenPath, "old\n");
+  reset([401, 200], {
+    beforeAnswer: async (n) => {
+      if (n === 0) clock = 1000;
+    },
+  });
+  const late = await outcome(request(fresh({ retry: retryPolicy(() => clock) }), readArgs, { timeoutMs: 500 }));
+  check("4b", late.error instanceof DeadlineExceededError, String(late.error));
+  check("4b", state.calls.length === 1, JSON.stringify(state.calls));
+
+  // 5. File bearer only: a caller Authorization header means no token source, so one call.
+  if (mode === "file-bearer") {
+    reset([401, 200]);
+    const fixed = await outcome(
+      request(fresh({ retry: retryPolicy(), headers: { Authorization: "Bearer fixed" } }), readArgs),
+    );
+    check("5", fixed.error !== undefined && statusOf(fixed.error) === 401, String(fixed.error));
+    check("5", JSON.stringify(state.calls) === '["Bearer fixed"]', JSON.stringify(state.calls));
+  }
+
+  // 6. A 404 is not retried.
+  await writeFile(tokenPath, "old\n");
+  reset([404, 200]);
+  const notFound = await outcome(request(fresh({ retry: retryPolicy() }), readArgs));
+  check("6", notFound.error !== undefined && statusOf(notFound.error) === 404, String(notFound.error));
+  check("6", state.calls.length === 1, JSON.stringify(state.calls));
+
+  // 7. A 503 retry is unchanged: 503, 503, 200 is three calls.
+  reset([503, 503, 200]);
+  const retried = await outcome(request(fresh({ retry: retryPolicy() }), readArgs));
+  check("7", JSON.stringify(retried.value) === '{"ok":true}', String(retried.error));
+  check("7", state.calls.length === 3, JSON.stringify(state.calls));
+}
+
+async function plainCase() {
+  // The plain runtime has no token source: a 401 gives exactly one call.
+  reset([401, 200]);
+  const { error } = await outcome(request(fresh({ retry: retryPolicy() }), readArgs));
+  check("plain", error !== undefined && statusOf(error) === 401, String(error));
+  check("plain", state.calls.length === 1, JSON.stringify(state.calls));
+}
+
+if (mode === "plain") {
+  await plainCase();
+} else {
+  await refreshCases();
+}
+
+console.log("ok");
+"##;
+
+/// Writes an axios stub package beside the generated tree (Node finds it by
+/// walking up from the runtime). The script always passes `config.axios`.
+fn write_refresh_axios_stub(root: &Path) {
+    let package = root.join("node_modules/axios");
+    fs::create_dir_all(&package).expect("create axios stub directory");
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"axios","type":"module","main":"index.js"}"#,
+    )
+    .expect("write axios stub manifest");
+    fs::write(
+        package.join("index.js"),
+        r#"export default { create() { throw new Error("stub axios: pass config.axios"); } };
+"#,
+    )
+    .expect("write axios stub");
+}
+
+fn run_refresh_script(label: &str, script: &Path, args: &[&str]) {
+    let run = Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg("--no-warnings")
+        .arg(script)
+        .args(args)
+        .output()
+        .expect("spawn node");
+    assert!(
+        run.status.success(),
+        "{label} refresh contract failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
+}
+
+#[derive(Clone, Copy)]
+enum RefreshAuth {
+    FileBearer,
+    Managed,
+}
+
+fn run_refresh_contract(label: &str, http_client: HttpClient, transport: &str, auth: RefreshAuth) {
+    let root = temp_dir(label);
+    let generated_dir = root.join("generated");
+    let token = root.join("token");
+    fs::write(&token, "old\n").expect("write token file");
+    let (output, base_url, mode) = match auth {
+        RefreshAuth::FileBearer => {
+            let file_bearer =
+                FileBearerAuth::new(&token, ".svc.cluster.local", [FileBearerScheme::Http])
+                    .expect("valid file bearer contract");
+            let output = generate_with_file_bearer_auth(SPEC, &opts(http_client), &file_bearer)
+                .expect("generate file-bearer TypeScript client");
+            (
+                output,
+                "http://svc.apps.svc.cluster.local:7373",
+                "file-bearer",
+            )
+        }
+        RefreshAuth::Managed => {
+            let ca = root.join("ca.crt");
+            fs::write(&ca, "test-ca\n").expect("write CA file");
+            let managed =
+                ManagedAuth::new(&ca, [FileBearerScheme::Https]).expect("valid managed contract");
+            let auth = GenerationAuth::new(None, Some(managed)).expect("valid auth selection");
+            let output = generate_with_auth(SPEC, &opts(http_client), &auth)
+                .expect("generate managed TypeScript client");
+            (output, "https://svc.example.internal", "managed")
+        }
+    };
+    output
+        .write_to_dir(&generated_dir)
+        .expect("write generated output");
+    if matches!(auth, RefreshAuth::Managed) {
+        // The managed token path is fixed in the output. Point this test's copy at the temp token.
+        let runtime = generated_dir.join("runtime.ts");
+        let text = fs::read_to_string(&runtime).expect("read managed runtime");
+        let fixed = format!("\"{MANAGED_TOKEN_PATH}\"");
+        assert!(
+            text.contains(&fixed),
+            "{label}: managed token path literal not found"
+        );
+        let text = text.replace(&fixed, &format!("\"{}\"", token.display()));
+        fs::write(&runtime, text).expect("write managed runtime with temp token path");
+    }
+    make_node_runnable(&generated_dir);
+    if transport == "axios" {
+        write_refresh_axios_stub(&root);
+    }
+    let script = root.join("contract.ts");
+    fs::write(
+        &script,
+        REFRESH_CONTRACT
+            .replace("__TRANSPORT__", transport)
+            .replace("__MODE__", mode),
+    )
+    .expect("write refresh contract script");
+    run_refresh_script(
+        label,
+        &script,
+        &[token.to_str().expect("UTF-8 temp path"), base_url],
+    );
+
+    if matches!(auth, RefreshAuth::Managed) {
+        // A plain client (no auth) runs the same script: a 401 gives exactly one call.
+        let plain_dir = root.join("plain");
+        let plain_generated = plain_dir.join("generated");
+        let plain = generate(SPEC, &opts(http_client)).expect("generate plain TypeScript client");
+        plain
+            .write_to_dir(&plain_generated)
+            .expect("write plain generated output");
+        make_node_runnable(&plain_generated);
+        let plain_script = plain_dir.join("contract.ts");
+        fs::write(
+            &plain_script,
+            REFRESH_CONTRACT
+                .replace("__TRANSPORT__", transport)
+                .replace("__MODE__", "plain"),
+        )
+        .expect("write plain contract script");
+        run_refresh_script(
+            &format!("{label}-plain"),
+            &plain_script,
+            &[
+                token.to_str().expect("UTF-8 temp path"),
+                "http://127.0.0.1:9",
+            ],
+        );
+    }
+    fs::remove_dir_all(root).expect("remove refresh temp directory");
+}
+
+#[test]
+fn fetch_backend_refresh_on_401_file_bearer() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    run_refresh_contract(
+        "fetch-file-bearer",
+        HttpClient::Fetch,
+        "fetch",
+        RefreshAuth::FileBearer,
+    );
+}
+
+#[test]
+fn axios_backend_refresh_on_401_file_bearer() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    run_refresh_contract(
+        "axios-file-bearer",
+        HttpClient::Axios,
+        "axios",
+        RefreshAuth::FileBearer,
+    );
+}
+
+#[test]
+fn fetch_backend_refresh_on_401_managed() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    run_refresh_contract(
+        "fetch-managed",
+        HttpClient::Fetch,
+        "fetch",
+        RefreshAuth::Managed,
+    );
+}
+
+#[test]
+fn axios_backend_refresh_on_401_managed() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    run_refresh_contract(
+        "axios-managed",
+        HttpClient::Axios,
+        "axios",
+        RefreshAuth::Managed,
+    );
 }
