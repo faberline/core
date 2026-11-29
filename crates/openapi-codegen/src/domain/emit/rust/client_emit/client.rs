@@ -88,10 +88,123 @@ pub fn emit(ops: &[OperationIR], tm: &TypeMap, auth: Option<&FileBearerAuth>) ->
 /// `x-retry-class` gets only this text.
 const RETRY_TYPES: &str = r#"#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryClass { SafeRead, IdempotencyKey, NonRetryable }
+/// The retry policy of a client. Only a call whose class allows it is retried,
+/// and only after a status 429, 502, 503 or 504, or a transport error.
+/// The cap `max_delay` applies to every delay, including a server `Retry-After`.
+/// The jitter bounds are `[d * (1 - jitter), d]`, where `d` is the capped
+/// exponential delay. `Retry-After` is read in both forms (seconds and HTTP
+/// date) and is never jittered. A `delay` that differs from the default still
+/// wins: it has no cap and no jitter. The default delay is now exponential
+/// (`base_delay * 2^(attempt - 1)`), which is a documented change of the default.
+/// The deadline covers all attempts.
 #[derive(Debug, Clone)]
-pub struct RetryPolicy { pub max_attempts: u32, pub delay: fn(u32) -> Duration }
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub delay: fn(u32) -> Duration,
+    /// The first delay before jitter. The default is 100 ms.
+    pub base_delay: Duration,
+    /// The cap for every delay, also for a server `Retry-After`. The default is 5 s.
+    pub max_delay: Duration,
+    /// The jitter, used clamped into `[0.0, 1.0]`. A NaN or infinite value counts as 0.0.
+    /// The default is 0.2.
+    pub jitter: f64,
+    /// The time, the sleep and the random source of the loop. The default is `SystemRetryClock`.
+    pub clock: Arc<dyn RetryClock>,
+}
 fn default_retry_delay(attempt: u32) -> Duration { Duration::from_millis(100 * u64::from(attempt)) }
-impl Default for RetryPolicy { fn default() -> Self { Self { max_attempts: 3, delay: default_retry_delay } } }
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            delay: default_retry_delay,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(5),
+            jitter: 0.2,
+            clock: Arc::new(SystemRetryClock),
+        }
+    }
+}
+/// Time, sleep and randomness of the retry loop. Replace it in a test.
+pub trait RetryClock: Send + Sync + std::fmt::Debug {
+    /// A monotonic instant, used for the deadline.
+    fn now(&self) -> std::time::Instant;
+    /// The wall clock, used only to read a `Retry-After` HTTP date.
+    fn wall(&self) -> std::time::SystemTime;
+    /// Waits for `duration`.
+    fn sleep(&self, duration: Duration);
+    /// A number in `[0, 1)`.
+    fn random(&self) -> f64;
+}
+/// The real clock. `random` has no new dependency: it reads `RandomState`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemRetryClock;
+impl RetryClock for SystemRetryClock {
+    fn now(&self) -> std::time::Instant { std::time::Instant::now() }
+    fn wall(&self) -> std::time::SystemTime { std::time::SystemTime::now() }
+    fn sleep(&self, duration: Duration) { std::thread::sleep(duration) }
+    fn random(&self) -> f64 {
+        use std::hash::{BuildHasher, Hasher};
+        let bits = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        (bits >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+/// The delay before the next attempt. A server `Retry-After` wins, capped and
+/// without jitter. Otherwise the default delay is exponential and jittered; a
+/// custom `delay` is used as it is.
+#[allow(dead_code)]
+fn retry_delay(retry: &RetryPolicy, attempt: u32, retry_after: Option<&str>) -> Duration {
+    if let Some(wait) = retry_after.and_then(|v| parse_retry_after(v, retry.clock.wall())) {
+        return wait.min(retry.max_delay); // a server value: capped, no jitter
+    }
+    let custom = (retry.delay)(attempt);
+    if custom != default_retry_delay(attempt) {
+        return custom; // the caller set `delay`: used as it is, no cap, no jitter
+    }
+    let exp = retry.base_delay
+        .checked_mul(1u32 << (attempt - 1).min(30))
+        .unwrap_or(retry.max_delay);
+    let d = exp.min(retry.max_delay);
+    let j = if retry.jitter.is_finite() { retry.jitter.clamp(0.0, 1.0) } else { 0.0 };
+    let r = retry.clock.random();
+    let r = if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 };
+    d.mul_f64(1.0 - j + j * r) // in [d * (1 - j), d]
+}
+/// Reads a `Retry-After` value: a number of seconds, or an HTTP date. Any other
+/// value gives `None`.
+#[allow(dead_code)]
+fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: Option<u64> = value.parse().ok();
+        return secs.map(Duration::from_secs);
+    }
+    let at = parse_http_date(value)?;
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
+}
+/// Reads only the form `Sun, 06 Nov 1994 08:49:37 GMT` (no new dependency).
+#[allow(dead_code)]
+fn parse_http_date(value: &str) -> Option<std::time::SystemTime> {
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = value.split(' ').collect();
+    if parts.len() != 6 || parts[5] != "GMT" || parts[0].len() != 4 || !parts[0].ends_with(',') { return None; }
+    if !digits(parts[1], 2) || !digits(parts[3], 4) { return None; }
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .iter().position(|m| *m == parts[2])? as i64 + 1;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 || hms.iter().any(|p| !digits(p, 2)) { return None; }
+    let day: i64 = parts[1].parse().ok()?;
+    let year: i64 = parts[3].parse().ok()?;
+    let (h, mi, s): (i64, i64, i64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    if !(1..=31).contains(&day) || h > 23 || mi > 59 || s > 60 { return None; }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + s;
+    u64::try_from(secs).ok().map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s))
+}
 "#;
 
 pub fn emit_with(
@@ -567,12 +680,21 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
         RetryClass::NonRetryable => false,
     };
     if !allowed { return send_with_options(req, options); }
+    let clock = retry.clock.clone();
     let max = retry.max_attempts.max(1);
+    let deadline_at = options.deadline.map(|d| clock.now() + d);
     let mut req = req;
     let mut attempt = 1u32;
     loop {
         let next = if attempt < max { req.try_clone() } else { None };
-        let result = send_with_options(req, options);
+        let attempt_options = match deadline_at {
+            Some(at) => CallOptions { deadline: Some(at.saturating_duration_since(clock.now())), cancel: options.cancel.clone() },
+            None => options.clone(),
+        };
+        let result = send_with_options(req, &attempt_options).map_err(|err| match (err, options.deadline) {
+            (ClientError::DeadlineExceeded(_), Some(whole)) => ClientError::DeadlineExceeded(whole),
+            (err, _) => err,
+        });
         let failed = match &result {
             Ok(resp) => matches!(resp.status().as_u16(), 429 | 502 | 503 | 504),
             Err(ClientError::Http(_)) => true,
@@ -580,7 +702,16 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
         };
         match next {
             Some(next) if failed => {
-                std::thread::sleep((retry.delay)(attempt));
+                let retry_after = match &result {
+                    Ok(resp) => resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_owned),
+                    Err(_) => None,
+                };
+                let delay = retry_delay(retry, attempt, retry_after.as_deref());
+                if let (Some(at), Some(whole)) = (deadline_at, options.deadline) {
+                    if delay >= at.saturating_duration_since(clock.now()) { return Err(ClientError::DeadlineExceeded(whole)); }
+                }
+                if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) { return Err(ClientError::Cancelled); }
+                clock.sleep(delay);
                 if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) { return Err(ClientError::Cancelled); }
                 req = next;
                 attempt += 1;

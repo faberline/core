@@ -119,7 +119,11 @@ separate outcome. Package publication remains a non-goal.
   cancellation propagation, `Retry-After`, bounded backoff and jitter, no retry
   without an app decision, safe read retry, keyed and unkeyed write decisions,
   provider failure before transport, redacted errors, and identical attempt
-  counts across languages.
+  counts across languages. Shipped in the three clients: Retry-After, a bounded
+  exponential backoff, jitter, deadline and cancel stop, and an injectable clock,
+  with tests on a fake clock (STATUS row bounded-retry-policy). Still open: the
+  common response-metadata hook, identical attempt counts across languages in one
+  shared fixture, and keyed and unkeyed write decisions by the app.
 - Tracking: [#3808](https://github.com/faberline/axiom/issues/3808) (`lumen@0.4.46`).
 
 ### Strict cross-language generation gates
