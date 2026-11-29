@@ -125,10 +125,13 @@ fn peer_lane_keeps_every_non_append_message_lossless_and_fifo() {
             candidate: NodeId::new(1),
             last_log_index: Index::new(2),
             last_log_term: Term::new(3),
+            pre_vote: false,
+            leader_transfer: false,
         }),
         RaftMsg::VoteResp(VoteResp {
             term: Term::new(20),
             granted: true,
+            pre_vote: false,
         }),
         RaftMsg::AppendResp(AppendResp {
             term: Term::new(30),
