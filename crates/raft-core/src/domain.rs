@@ -5,6 +5,7 @@
 
 mod conf_state;
 mod delivery;
+mod election_reason;
 mod entry;
 mod ids;
 mod membership;
@@ -18,6 +19,7 @@ mod timing;
 
 pub use conf_state::ConfState;
 pub use delivery::RaftDelivery;
+pub use election_reason::ElectionReason;
 pub use entry::{EntryKind, RaftEntry};
 pub use ids::{Index, NodeId, Term};
 pub use membership::{auto_membership, Membership};

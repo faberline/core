@@ -1,4 +1,5 @@
 use super::RaftNode;
+use crate::domain::election_reason::ElectionReason;
 use crate::domain::entry::{EntryKind, RaftEntry};
 use crate::domain::ids::{Index, NodeId, Term};
 use crate::domain::message::{RaftMsg, VoteReq, VoteResp};
@@ -19,7 +20,9 @@ impl RaftNode {
         self.base_election_timeout() + 1 + x % ELECTION_TIMEOUT_FLOOR_TICKS
     }
 
-    pub(super) fn start_election(&mut self) {
+    pub(super) fn start_election(&mut self, reason: ElectionReason) {
+        self.election_reason = Some(reason);
+        self.election_silence = self.leader_silence;
         let retry = self.role == Role::Candidate;
         self.current_term = self.current_term.next();
         self.role = Role::Candidate;

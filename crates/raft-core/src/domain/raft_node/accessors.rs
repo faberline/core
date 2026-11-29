@@ -1,5 +1,6 @@
 use super::RaftNode;
 use crate::domain::conf_state::ConfState;
+use crate::domain::election_reason::ElectionReason;
 use crate::domain::ids::{Index, NodeId, Term};
 use crate::domain::role::Role;
 
@@ -32,6 +33,18 @@ impl RaftNode {
     /// Enable or disable the leader `Noop` entry for later elections.
     pub fn set_leader_noop(&mut self, enabled: bool) {
         self.leader_noop = enabled;
+    }
+    /// Why this node started its last election, if it ever did.
+    pub fn election_reason(&self) -> Option<ElectionReason> {
+        self.election_reason
+    }
+    /// Ticks without a leader message when the last election started.
+    pub fn election_silence_ticks(&self) -> u64 {
+        self.election_silence
+    }
+    /// Ticks since the last valid leader message.
+    pub fn leader_silence_ticks(&self) -> u64 {
+        self.leader_silence
     }
     pub fn current_term(&self) -> Term {
         self.current_term

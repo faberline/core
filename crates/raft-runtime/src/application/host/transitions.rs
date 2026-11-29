@@ -1,7 +1,7 @@
 //! Election-visible state changes of one node, derived from its view before
 //! and after a step. Logging is info-level and only for these rare changes.
 
-use raft_core::{NodeId, RaftNode, Role, Term};
+use raft_core::{ElectionReason, NodeId, RaftNode, Role, Term};
 
 /// The part of a node that an election log line reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +9,8 @@ pub(crate) struct NodeView {
     pub(crate) role: Role,
     pub(crate) term: Term,
     pub(crate) leader: Option<NodeId>,
+    pub(crate) election_reason: Option<ElectionReason>,
+    pub(crate) election_silence: u64,
 }
 
 impl NodeView {
@@ -17,6 +19,8 @@ impl NodeView {
             role: node.role(),
             term: node.current_term(),
             leader: node.leader(),
+            election_reason: node.election_reason(),
+            election_silence: node.election_silence_ticks(),
         }
     }
 }
@@ -26,6 +30,8 @@ pub(crate) enum Transition {
     ElectionStarted {
         old_term: Term,
         new_term: Term,
+        reason: ElectionReason,
+        silence_ticks: u64,
     },
     TermChanged {
         old_term: Term,
@@ -45,6 +51,8 @@ pub(crate) fn transitions(before: NodeView, after: NodeView) -> Vec<Transition> 
         out.push(Transition::ElectionStarted {
             old_term: before.term,
             new_term: after.term,
+            reason: after.election_reason.unwrap_or(ElectionReason::Timeout),
+            silence_ticks: after.election_silence,
         });
     } else if after.term != before.term {
         out.push(Transition::TermChanged {
@@ -64,16 +72,28 @@ pub(crate) fn transitions(before: NodeView, after: NodeView) -> Vec<Transition> 
 
 /// Writes one info line per transition, under the `raft_runtime::election`
 /// target, with structured fields.
-pub(crate) fn log_transitions(id: NodeId, group: &str, list: &[Transition]) {
+pub(crate) fn log_transitions(
+    id: NodeId,
+    group: &str,
+    list: &[Transition],
+    tick: std::time::Duration,
+) {
     for transition in list {
         match *transition {
-            Transition::ElectionStarted { old_term, new_term } => tracing::info!(
+            Transition::ElectionStarted {
+                old_term,
+                new_term,
+                reason,
+                silence_ticks,
+            } => tracing::info!(
                 target: "raft_runtime::election",
                 node = id.get(),
                 group,
                 old_term = old_term.get(),
                 new_term = new_term.get(),
-                reason = "election timeout or timeout-now",
+                reason = reason.as_str(),
+                ticks_since_leader_message = silence_ticks,
+                ms_since_leader_message = silence_ticks.saturating_mul(tick.as_millis() as u64),
                 "raft: election started"
             ),
             Transition::TermChanged { old_term, new_term } => tracing::info!(
@@ -114,7 +134,31 @@ mod tests {
             role,
             term: Term::new(term),
             leader: leader.map(NodeId::new),
+            election_reason: None,
+            election_silence: 0,
         }
+    }
+
+    #[test]
+    fn election_start_carries_reason_and_silence_of_after() {
+        let before = view(Role::Follower, 1, Some(1));
+        let after = NodeView {
+            role: Role::Candidate,
+            term: Term::new(2),
+            leader: None,
+            election_reason: Some(ElectionReason::TimeoutNow),
+            election_silence: 7,
+        };
+        let out = transitions(before, after);
+        assert_eq!(
+            out[0],
+            Transition::ElectionStarted {
+                old_term: Term::new(1),
+                new_term: Term::new(2),
+                reason: ElectionReason::TimeoutNow,
+                silence_ticks: 7,
+            }
+        );
     }
 
     #[test]
@@ -135,6 +179,8 @@ mod tests {
                 Transition::ElectionStarted {
                     old_term: Term::new(1),
                     new_term: Term::new(2),
+                    reason: ElectionReason::Timeout,
+                    silence_ticks: 0,
                 },
                 Transition::LeaderChanged {
                     old_leader: Some(NodeId::new(1)),

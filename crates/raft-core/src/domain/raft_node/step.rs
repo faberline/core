@@ -1,4 +1,5 @@
 use super::RaftNode;
+use crate::domain::election_reason::ElectionReason;
 use crate::domain::ids::NodeId;
 use crate::domain::message::{Outgoing, RaftMsg, TimeoutNowReq};
 use crate::domain::role::Role;
@@ -16,6 +17,7 @@ impl RaftNode {
 
     /// Advance one logical tick: leaders heartbeat, voters may start an election.
     pub fn tick(&mut self) {
+        self.leader_silence = self.leader_silence.saturating_add(1);
         self.election_elapsed += 1;
         self.heartbeat_elapsed += 1;
         if self.role == Role::Leader {
@@ -47,7 +49,7 @@ impl RaftNode {
                 self.resend_votes();
             }
             if self.election_elapsed >= self.election_timeout {
-                self.start_election();
+                self.start_election(ElectionReason::Timeout);
             }
         }
     }
