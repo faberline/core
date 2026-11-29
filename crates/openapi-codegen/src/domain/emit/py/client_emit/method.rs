@@ -208,24 +208,30 @@ pub(super) fn emit_method(
 
     if let Some(class) = retry_class_literal(ir.retry_class) {
         // A timeout ends the call with DeadlineExceededError. The retry loop sends
-        // the request again only for a retryable failure; each attempt uses `timeout`.
-        // A cancel ends the whole call: `_call` ends the send, and the sleep before
-        // a retry checks `cancel_event`.
-        let (send, sleep) = if is_async {
+        // the request again only for a retryable failure. Each attempt gets the time
+        // left before the deadline (`_timeout`), and the wait before a retry is
+        // computed in the `except` block: it ends the call when it would pass the deadline.
+        // A cancel ends the whole call: `_call` ends the send, the wait before a retry
+        // checks `cancel_event`, and the sleep checks it again.
+        let (send, pre_sleep, sleep) = if is_async {
             (
-                format!("await _call(self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=timeout), timeout, cancel_event)"),
-                "            await asyncio.sleep(_retry_delay(self._retry, _attempt))\n            if cancel_event is not None and cancel_event.is_set():\n                raise CancelledError()\n".to_string(),
+                format!("await _call(self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=_timeout), _timeout, cancel_event)"),
+                "                if cancel_event is not None and cancel_event.is_set():\n                    raise CancelledError()\n".to_string(),
+                "            await _async_sleep(self._retry, _delay)\n            if cancel_event is not None and cancel_event.is_set():\n                raise CancelledError()\n".to_string(),
             )
         } else {
             (
-                format!("self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=timeout)"),
-                "            time.sleep(_retry_delay(self._retry, _attempt))\n".to_string(),
+                format!("self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=_timeout)"),
+                String::new(),
+                "            _sync_sleep(self._retry, _delay)\n".to_string(),
             )
         };
         m.push_str(&format!(
             "        _attempts = _retry_attempts(self._retry, \"{class}\", _headers)\n"
         ));
         m.push_str("        _attempt = 0\n");
+        m.push_str("        _deadline_at = _retry_deadline_at(self._retry, timeout)\n");
+        m.push_str("        _timeout = timeout\n");
         m.push_str("        while True:\n");
         m.push_str("            _attempt += 1\n");
         m.push_str("            try:\n");
@@ -237,7 +243,10 @@ pub(super) fn emit_method(
         m.push_str("                    raise DeadlineExceededError(timeout) from _exc\n");
         m.push_str("                if _attempt >= _attempts or not _is_retryable(_exc):\n");
         m.push_str("                    raise\n");
+        m.push_str(&pre_sleep);
+        m.push_str("                _delay = _retry_wait(self._retry, _attempt, _exc, timeout, _deadline_at)\n");
         m.push_str(&sleep);
+        m.push_str("            _timeout = _retry_timeout(timeout, _deadline_at, self._retry)\n");
         m.push_str(&format!("        {ret_stmt}\n"));
     } else {
         // A timeout ends the call with DeadlineExceededError; without a retry class the
