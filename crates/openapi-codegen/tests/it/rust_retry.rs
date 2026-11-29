@@ -4,12 +4,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use openapi_codegen::{
-    generate_for_target, GenOptions, GeneratedOutput, Lang, RustTarget, TargetProfile,
+    generate_for_target, generate_for_target_with_file_bearer_auth, FileBearerAuth,
+    FileBearerScheme, GenOptions, GeneratedOutput, Lang, RustTarget, TargetProfile,
 };
 
 const SPEC: &str = r##"{
@@ -648,6 +649,457 @@ serde_json = "1"
         "defaults|3 100000000 5000000000 0.2 200000000"
     );
     assert_eq!(count.load(Ordering::SeqCst), 0, "defaults sent no request");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+const REFRESH_CONSUMER: &str = r#"use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use generated_refresh::client::{CallOptions, Client, ClientError, RetryClock, RetryPolicy, TransportPolicy};
+
+/// Time stands still until the flag file exists; then the clock jumps 10 s.
+#[derive(Debug)]
+struct JumpClock {
+    flag: PathBuf,
+    start: Instant,
+}
+
+impl RetryClock for JumpClock {
+    fn now(&self) -> Instant {
+        if self.flag.exists() { self.start + Duration::from_secs(10) } else { self.start }
+    }
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+    fn sleep(&self, _duration: Duration) {}
+    fn random(&self) -> f64 {
+        0.0
+    }
+}
+
+fn line<T>(result: Result<T, ClientError>, ok: impl Fn(&T) -> String) -> String {
+    match result {
+        Ok(value) => ok(&value),
+        Err(ClientError::DeadlineExceeded(_)) => "deadline".to_string(),
+        Err(_) => "err".to_string(),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args[1].as_str();
+    let base_url = args[2].clone();
+    let token_path = PathBuf::from(&args[3]);
+    let flag_path = PathBuf::from(&args[4]);
+    fs::write(&token_path, "old\n").expect("write old token");
+    let _ = fs::remove_file(&flag_path);
+    let client = match mode {
+        "deadline_spent" => Client::with_policy(
+            base_url,
+            TransportPolicy {
+                retry: Some(RetryPolicy {
+                    clock: Arc::new(JumpClock { flag: flag_path.clone(), start: Instant::now() }),
+                    ..RetryPolicy::default()
+                }),
+                ..TransportPolicy::default()
+            },
+        ),
+        "fixed_token_401" => Client::new(base_url)
+            .with_default_header("Authorization", "Bearer fixed")
+            .expect("fixed header"),
+        _ => Client::new(base_url),
+    };
+    let text = match mode {
+        "safe_401_200" | "safe_401_401" | "safe_404" | "fixed_token_401" | "ineligible_401" => {
+            line(client.safe_read(), |p| format!("ok {}", p.ok))
+        }
+        "never_401" => line(client.never_retry(), |p| format!("ok {}", p.ok)),
+        "plain_401" => line(client.plain(), |p| format!("ok {}", p.ok)),
+        "keyed_nokey_401" => line(client.keyed(None), |p| format!("ok {}", p.ok)),
+        "keyed_empty_401" => line(client.keyed(Some(String::new())), |p| format!("ok {}", p.ok)),
+        "keyed_key_401_200" => line(client.keyed(Some("k1".to_string())), |p| format!("ok {}", p.ok)),
+        "deadline_first" | "deadline_second" | "deadline_spent" => {
+            let deadline = if mode == "deadline_spent" { Duration::from_secs(5) } else { Duration::from_millis(400) };
+            let options = CallOptions { deadline: Some(deadline), ..Default::default() };
+            line(client.safe_read_with(options), |p| format!("ok {}", p.ok))
+        }
+        other => panic!("unknown mode {other}"),
+    };
+    println!("{text}");
+}
+"#;
+
+const ELIGIBLE_BASE: &str = "http://svc.apps.svc.cluster.local";
+
+type AuthLog = Arc<Mutex<Vec<Option<String>>>>;
+
+/// What the stub does just before it writes a 401 reply.
+#[derive(Clone, Copy)]
+enum Hook {
+    Nothing,
+    WriteNewToken,
+    CreateFlag,
+}
+
+struct RefreshCase {
+    mode: &'static str,
+    replies: Vec<Vec<u8>>,
+    delays_ms: Vec<u64>,
+    hook: Hook,
+    eligible: bool,
+    expected_count: usize,
+    expected_values: Vec<Option<&'static str>>,
+    expected_stdout: &'static str,
+}
+
+fn refresh_cases() -> Vec<RefreshCase> {
+    let unauthorized = || reply("401 Unauthorized", None);
+    let fast = || FAST_REPLY.to_vec();
+    let case = |mode,
+                replies,
+                delays_ms,
+                hook,
+                eligible,
+                expected_count,
+                expected_values,
+                expected_stdout| RefreshCase {
+        mode,
+        replies,
+        delays_ms,
+        hook,
+        eligible,
+        expected_count,
+        expected_values,
+        expected_stdout,
+    };
+    let old = Some("Bearer old");
+    let new = Some("Bearer new");
+    vec![
+        case(
+            "safe_401_200",
+            vec![unauthorized(), fast()],
+            vec![],
+            Hook::WriteNewToken,
+            true,
+            2,
+            vec![old, new],
+            "ok true",
+        ),
+        case(
+            "safe_401_401",
+            vec![unauthorized(), unauthorized()],
+            vec![],
+            Hook::WriteNewToken,
+            true,
+            2,
+            vec![old, new],
+            "err",
+        ),
+        case(
+            "never_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "err",
+        ),
+        case(
+            "plain_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "err",
+        ),
+        case(
+            "keyed_nokey_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "err",
+        ),
+        case(
+            "keyed_empty_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "err",
+        ),
+        case(
+            "keyed_key_401_200",
+            vec![unauthorized(), fast()],
+            vec![],
+            Hook::WriteNewToken,
+            true,
+            2,
+            vec![old, new],
+            "ok true",
+        ),
+        case(
+            "deadline_first",
+            vec![fast()],
+            vec![1500],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "deadline",
+        ),
+        case(
+            "deadline_second",
+            vec![unauthorized(), fast()],
+            vec![100, 1500],
+            Hook::WriteNewToken,
+            true,
+            2,
+            vec![old, new],
+            "deadline",
+        ),
+        case(
+            "deadline_spent",
+            vec![unauthorized()],
+            vec![],
+            Hook::CreateFlag,
+            true,
+            1,
+            vec![old],
+            "deadline",
+        ),
+        case(
+            "fixed_token_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![Some("Bearer fixed")],
+            "err",
+        ),
+        case(
+            "ineligible_401",
+            vec![unauthorized()],
+            vec![],
+            Hook::Nothing,
+            false,
+            1,
+            vec![None],
+            "err",
+        ),
+        case(
+            "safe_404",
+            vec![reply("404 Not Found", None)],
+            vec![],
+            Hook::Nothing,
+            true,
+            1,
+            vec![old],
+            "err",
+        ),
+    ]
+}
+
+/// Reads one request head and returns it as text.
+fn read_head_text(stream: &mut std::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream
+            .read(&mut chunk)
+            .expect("read auth stub request head");
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// Request `n` gets `replies[n]` (the last reply repeats). It sleeps `delays_ms[n]` first when
+/// given, and runs `on_401` just before it writes a 401. It logs each request's `Authorization`
+/// values, joined with `, `, so a second line shows up as a second value.
+fn auth_script_server(
+    replies: Vec<Vec<u8>>,
+    delays_ms: Vec<u64>,
+    on_401: Box<dyn Fn() + Send>,
+) -> (SocketAddr, Arc<AtomicUsize>, AuthLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind auth script server");
+    let addr = listener.local_addr().expect("auth script server address");
+    let count = Arc::new(AtomicUsize::new(0));
+    let log: AuthLog = Arc::new(Mutex::new(Vec::new()));
+    let (count_for_thread, log_for_thread) = (Arc::clone(&count), Arc::clone(&log));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept auth script request");
+            let head = read_head_text(&mut stream);
+            let values: Vec<&str> = head
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("authorization")
+                            .then_some(value.trim())
+                    })
+                })
+                .collect();
+            log_for_thread
+                .lock()
+                .expect("lock auth log")
+                .push((!values.is_empty()).then(|| values.join(", ")));
+            let seen = count_for_thread.fetch_add(1, Ordering::SeqCst);
+            if let Some(ms) = delays_ms.get(seen) {
+                thread::sleep(std::time::Duration::from_millis(*ms));
+            }
+            let index = seen.min(replies.len() - 1);
+            if replies[index].starts_with(b"HTTP/1.1 401") {
+                on_401();
+            }
+            // The client may have given up at its deadline; a failed write is not a test failure.
+            let _ = stream.write_all(&replies[index]);
+        }
+    });
+    (addr, count, log)
+}
+
+fn run_refresh(
+    binary: &Path,
+    mode: &str,
+    base_url: &str,
+    token_path: &Path,
+    flag_path: &Path,
+    proxy: Option<SocketAddr>,
+) -> Output {
+    let mut command = Command::new(binary);
+    command
+        .arg(mode)
+        .arg(base_url)
+        .arg(token_path)
+        .arg(flag_path)
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy");
+    match proxy {
+        Some(addr) => {
+            command
+                .env("HTTP_PROXY", format!("http://{addr}"))
+                .env("http_proxy", format!("http://{addr}"))
+                .env("NO_PROXY", "")
+                .env("no_proxy", "");
+        }
+        None => {
+            command
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1");
+        }
+    }
+    command.output().expect("spawn generated refresh consumer")
+}
+
+#[test]
+fn generated_rust_client_refresh_on_401() {
+    let root = temp_dir("rust-refresh");
+    let source = root.join("src");
+    let token_path = root.join("token");
+    let flag_path = root.join("flag");
+    let target = TargetProfile::Rust(RustTarget::Rust2021);
+    let auth = FileBearerAuth::new(&token_path, ".svc.cluster.local", [FileBearerScheme::Http])
+        .expect("valid file bearer contract");
+    let generated = generate_for_target_with_file_bearer_auth(SPEC, &opts(target), target, &auth)
+        .expect("generate Rust refresh client");
+    materialize(&generated, &source);
+    fs::rename(source.join("mod.rs"), source.join("lib.rs")).expect("install Rust lib root");
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "generated_refresh"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+"#,
+    )
+    .expect("write generated Rust manifest");
+    fs::write(source.join("main.rs"), REFRESH_CONSUMER).expect("write generated Rust consumer");
+    let build = Command::new("cargo")
+        .arg("build")
+        .arg("--quiet")
+        .arg("--offline")
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output()
+        .expect("spawn cargo build for generated refresh client");
+    assert_success(&build, "compile generated Rust refresh client");
+    let binary = root.join("target/debug/generated_refresh");
+
+    for case in refresh_cases() {
+        let hook: Box<dyn Fn() + Send> = match case.hook {
+            Hook::Nothing => Box::new(|| {}),
+            Hook::WriteNewToken => {
+                let token = token_path.clone();
+                Box::new(move || fs::write(&token, "new\n").expect("write new token"))
+            }
+            Hook::CreateFlag => {
+                let flag = flag_path.clone();
+                Box::new(move || fs::write(&flag, "").expect("create clock flag"))
+            }
+        };
+        let (addr, count, log) = auth_script_server(case.replies, case.delays_ms, hook);
+        let (base_url, proxy) = if case.eligible {
+            (ELIGIBLE_BASE.to_string(), Some(addr))
+        } else {
+            (format!("http://{addr}"), None)
+        };
+        let started = std::time::Instant::now();
+        let out = run_refresh(
+            &binary,
+            case.mode,
+            &base_url,
+            &token_path,
+            &flag_path,
+            proxy,
+        );
+        let elapsed = started.elapsed();
+        assert_success(&out, case.mode);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            case.expected_stdout,
+            "{}",
+            case.mode
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            case.expected_count,
+            "{} request count",
+            case.mode
+        );
+        let values = log.lock().expect("lock auth log").clone();
+        let expected: Vec<Option<String>> = case
+            .expected_values
+            .iter()
+            .map(|value| value.map(str::to_string))
+            .collect();
+        assert_eq!(values, expected, "{} Authorization values", case.mode);
+        if case.mode == "deadline_second" {
+            // The re-send gets the time left (about 300 ms), not a new 400 ms deadline.
+            assert!(
+                elapsed < std::time::Duration::from_millis(1200),
+                "deadline_second took {elapsed:?}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -452,3 +452,77 @@ fn the_retry_policy_has_a_bounded_backoff_and_a_clock() {
         assert!(out.contains(needle), "missing `{needle}`: {out}");
     }
 }
+
+fn file_bearer_out(json: &str) -> String {
+    let s: Spec = serde_json::from_str(json).unwrap();
+    let tm = build_type_map(&s);
+    let auth = crate::domain::FileBearerAuth::new(
+        "/var/run/secrets/token",
+        ".svc.cluster.local",
+        [crate::domain::FileBearerScheme::Http],
+    )
+    .unwrap();
+    emit_with(&operations::build(&s), &tm, Some(&auth), None)
+}
+
+const SAFE_READ_SPEC: &str = r##"{"paths":{
+  "/thing":{"get":{"operationId":"getThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok"}}}},
+  "/plain":{"get":{"operationId":"getPlain","responses":{"200":{"description":"ok"}}}}
+}}"##;
+
+#[test]
+fn file_bearer_client_emits_send_with_refresh() {
+    let out = file_bearer_out(SAFE_READ_SPEC);
+    assert!(out.contains("fn send_with_refresh("), "{out}");
+    assert!(
+        out.contains("RetryClass::SafeRead => req.try_clone(),"),
+        "{out}"
+    );
+    assert!(
+        out.contains("let token_source = !request_headers.contains_key(reqwest::header::AUTHORIZATION) && file_bearer_target_is_eligible(&self.base_url);"),
+        "{out}"
+    );
+    assert!(
+        out.contains("send_with_refresh(&self.policy, req, &options, RetryClass::SafeRead, token_source, &||"),
+        "{out}"
+    );
+}
+
+#[test]
+fn managed_client_emits_send_with_refresh() {
+    let out = managed_out_for(SAFE_READ_SPEC);
+    assert!(out.contains("fn send_with_refresh("), "{out}");
+    assert!(out.contains("let token_source = true;"), "{out}");
+    assert!(
+        out.contains("attach_managed(&self.base_url, &self.ca_path, &mut h)?;"),
+        "{out}"
+    );
+}
+
+#[test]
+fn client_without_a_token_source_has_no_refresh() {
+    let out = render_spec(SAFE_READ_SPEC);
+    assert!(!out.contains("send_with_refresh"), "{out}");
+    assert!(
+        out.contains("send_with_retry(&self.policy, req, &options, RetryClass::SafeRead)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn ndjson_and_unclassified_calls_keep_the_old_send() {
+    let out = file_bearer_out(
+        r##"{"paths":{"/plain":{"get":{"operationId":"getPlain","responses":{"200":{"description":"ok"}}}},"/items":{"get":{"operationId":"listItems","responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"$ref":"#/components/schemas/Item"}}}}}}}},"components":{"schemas":{"Item":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}}}"##,
+    );
+    assert!(out.contains("send_with_options(req, &options)"), "{out}");
+    assert!(!out.contains("send_with_refresh(&self.policy"), "{out}");
+}
+
+fn managed_out_for(json: &str) -> String {
+    let s: Spec = serde_json::from_str(json).unwrap();
+    let tm = build_type_map(&s);
+    let managed =
+        crate::domain::ManagedAuth::new("/etc/ca/ca.crt", [crate::domain::FileBearerScheme::Https])
+            .unwrap();
+    emit_with(&operations::build(&s), &tm, None, Some(&managed))
+}

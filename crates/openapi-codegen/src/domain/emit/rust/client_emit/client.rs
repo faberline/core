@@ -57,8 +57,9 @@ const MANAGED_HELPERS: &str = r#"fn managed_read(path: &std::path::Path, what: &
 }
 
 // Runs before every transport call. A managed client has no anonymous mode:
-// every failure here stops the request, and a method makes exactly one
-// transport call, so a 401 is never retried without the token.
+// every failure here stops the request. After a 401, a safe-read call (or a
+// keyed write) is sent one more time with a fresh token (send_with_refresh);
+// a 401 is never retried without the token.
 fn attach_managed(base_url: &str, ca_path: &std::path::Path, headers: &mut reqwest::header::HeaderMap) -> ClientResult<()> {
     use reqwest::header::{HeaderValue, AUTHORIZATION};
     let https = reqwest::Url::parse(base_url).is_ok_and(|url| url.scheme() == "https");
@@ -204,6 +205,61 @@ fn parse_http_date(value: &str) -> Option<std::time::SystemTime> {
     let days = era * 146097 + doe - 719468;
     let secs = days * 86400 + h * 3600 + mi * 60 + s;
     u64::try_from(secs).ok().map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s))
+}
+"#;
+
+const AUTH_REFRESH: &str = r#"/// Sends like `send_with_retry`. After a final 401, a call whose token came from a
+/// token source (`token_source`) and whose class allows it is sent one more time
+/// with the headers that `refresh` builds again. The re-send does not sleep, never
+/// loops, and uses the time left of the caller's deadline. A second 401 is returned.
+#[allow(dead_code)]
+fn send_with_refresh(
+    policy: &TransportPolicy,
+    req: reqwest::blocking::RequestBuilder,
+    options: &CallOptions,
+    class: RetryClass,
+    token_source: bool,
+    refresh: &dyn Fn() -> ClientResult<reqwest::header::HeaderMap>,
+) -> ClientResult<reqwest::blocking::Response> {
+    let clock: Arc<dyn RetryClock> = match policy.retry.as_ref() {
+        Some(retry) => retry.clock.clone(),
+        None => Arc::new(SystemRetryClock),
+    };
+    let started = clock.now();
+    let again = if token_source {
+        match class {
+            RetryClass::SafeRead => req.try_clone(),
+            RetryClass::IdempotencyKey => {
+                let keyed = req
+                    .try_clone()
+                    .and_then(|r| r.build().ok())
+                    .is_some_and(|r| r.headers().get("idempotency-key").is_some_and(|v| !v.is_empty()));
+                if keyed { req.try_clone() } else { None }
+            }
+            RetryClass::NonRetryable => None,
+        }
+    } else {
+        None
+    };
+    let first = send_with_retry(policy, req, options, class);
+    let Some(again) = again else { return first; };
+    if !matches!(&first, Ok(resp) if resp.status().as_u16() == 401) { return first; }
+    drop(first);
+    if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) { return Err(ClientError::Cancelled); }
+    let left = match options.deadline {
+        Some(whole) => {
+            let left = whole.saturating_sub(clock.now().saturating_duration_since(started));
+            if left.is_zero() { return Err(ClientError::DeadlineExceeded(whole)); }
+            Some(left)
+        }
+        None => None,
+    };
+    let fresh = refresh()?;
+    let attempt = CallOptions { deadline: left, cancel: options.cancel.clone() };
+    send_with_options(again.headers(fresh), &attempt).map_err(|err| match (err, options.deadline) {
+        (ClientError::DeadlineExceeded(_), Some(whole)) => ClientError::DeadlineExceeded(whole),
+        (err, _) => err,
+    })
 }
 "#;
 
@@ -721,6 +777,9 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
     }
 }
 "#);
+    if auth.is_some() || managed.is_some() {
+        out.push_str(AUTH_REFRESH);
+    }
     out
 }
 

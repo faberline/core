@@ -121,7 +121,7 @@ separate outcome. Package publication remains a non-goal.
   provider failure before transport, redacted errors, and identical attempt
   counts across languages. Shipped in the three clients: Retry-After, a bounded
   exponential backoff, jitter, deadline and cancel stop, and an injectable clock,
-  with tests on a fake clock (STATUS row bounded-retry-policy). Still open: the
+  with tests on a fake clock (STATUS row bounded-retry-policy). A 401 gets one re-send with a fresh token for a client with a token source (STATUS row one-401-retry-fresh-token). Still open: the
   common response-metadata hook, identical attempt counts across languages in one
   shared fixture, and keyed and unkeyed write decisions by the app.
 - Tracking: [#3808](https://github.com/faberline/axiom/issues/3808) (`lumen@0.4.46`).

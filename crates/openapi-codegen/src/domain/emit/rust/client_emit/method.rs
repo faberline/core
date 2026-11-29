@@ -191,6 +191,7 @@ pub(super) fn emit_method(
         name.clone()
     };
     let retry_class = retry_class_name(ir.retry_class);
+    let refresh_401 = twin && (file_bearer_auth || managed) && retry_class.is_some();
     let mut m = String::new();
     if let (true, Some(class)) = (twin, retry_class) {
         m.push_str(&format!(
@@ -271,10 +272,16 @@ pub(super) fn emit_method(
             }
         }
         if managed {
+            if refresh_401 {
+                m.push_str("        let token_source = true;\n");
+            }
             m.push_str(
                 "        attach_managed(&self.base_url, &self.ca_path, &mut request_headers)?;\n",
             );
         } else {
+            if refresh_401 {
+                m.push_str("        let token_source = !request_headers.contains_key(reqwest::header::AUTHORIZATION) && file_bearer_target_is_eligible(&self.base_url);\n");
+            }
             m.push_str("        attach_file_bearer(&self.base_url, &mut request_headers)?;\n");
         }
     }
@@ -359,6 +366,8 @@ pub(super) fn emit_method(
     }
     let send = if twin {
         match retry_class {
+            Some(class) if refresh_401 && managed => format!("send_with_refresh(&self.policy, req, &options, RetryClass::{class}, token_source, &|| {{ let mut h = reqwest::header::HeaderMap::new(); attach_managed(&self.base_url, &self.ca_path, &mut h)?; Ok(h) }})"),
+            Some(class) if refresh_401 => format!("send_with_refresh(&self.policy, req, &options, RetryClass::{class}, token_source, &|| {{ let mut h = reqwest::header::HeaderMap::new(); attach_file_bearer(&self.base_url, &mut h)?; Ok(h) }})"),
             Some(class) => {
                 format!("send_with_retry(&self.policy, req, &options, RetryClass::{class})")
             }
