@@ -147,10 +147,13 @@ export class CancelledError extends Error {
 
 export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number) {
+  /** The raw `Retry-After` header of the response, when the server sent one. */
+  readonly retryAfter: string | undefined;
+  constructor(status: number, retryAfter?: string) {
     super(`HTTP ${status}`);
     this.name = "HttpError";
     this.status = status;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -197,8 +200,33 @@ export type RetryClass = "safe-read" | "idempotency-key" | "non-retryable";
 export interface RetryPolicy {
   /** Total attempts including the first. Default 3. */
   maxAttempts?: number;
-  /** Wait before attempt `attempt + 1`; `attempt` counts from 1. Default `100 * attempt`. No jitter. */
+  /**
+   * Wait before attempt `attempt + 1`; `attempt` counts from 1. No jitter, no cap.
+   * When set, it replaces the exponential rule below (a `Retry-After` header
+   * of the response still wins, capped by `maxDelayMs`).
+   */
   delayMs?: (attempt: number) => number;
+  /**
+   * Base of the exponential delay, in ms. Default 100. The delay before attempt
+   * `attempt + 1` is `min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))`, before jitter.
+   * Without `delayMs`, the default is this exponential rule (it was linear before).
+   */
+  baseDelayMs?: number;
+  /**
+   * Cap on any retry delay, in ms, including a server `Retry-After`. Default 5000.
+   */
+  maxDelayMs?: number;
+  /**
+   * Jitter share, clamped into [0, 1]. Default 0.2. An exponential delay `d` is
+   * drawn from `[d * (1 - jitter), d)`. A `Retry-After` delay has no jitter.
+   */
+  jitter?: number;
+  /** Clock in ms since the epoch, for `Retry-After` dates and the deadline. Default `Date.now`. */
+  now?: () => number;
+  /** Waits one retry delay, in ms. Default: a timer. Set it in tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Random source in [0, 1) for the jitter. Default `Math.random`. */
+  random?: () => number;
 }
 
 export interface RequestArgs {
@@ -292,6 +320,39 @@ function pause(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * A `Retry-After` header as milliseconds: a whole number of seconds, or an HTTP
+ * date read against `nowMs`. Any other value (`soon`, `-1`, empty) gives `undefined`.
+ */
+function parseRetryAfterMs(value: string | undefined, nowMs: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    const at = Date.parse(value);
+    if (!Number.isNaN(at)) return Math.max(0, at - nowMs);
+  }
+  return undefined;
+}
+
+/**
+ * The wait before attempt `attempt + 1`, in ms. Order: a `Retry-After` value,
+ * capped by `maxDelayMs` and never jittered; else `delayMs` as it is; else the
+ * exponential rule `d = min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))`,
+ * drawn from `[d * (1 - jitter), d)`.
+ */
+function retryDelayMs(retry: RetryPolicy, attempt: number, retryAfter: string | undefined): number {
+  const maxDelayMs = retry.maxDelayMs ?? 5000;
+  const now = retry.now ?? Date.now;
+  const fromServer = parseRetryAfterMs(retryAfter, now());
+  if (fromServer !== undefined) return Math.min(maxDelayMs, fromServer);
+  if (retry.delayMs !== undefined) return retry.delayMs(attempt);
+  const baseDelayMs = retry.baseDelayMs ?? 100;
+  const jitter = Math.min(1, Math.max(0, retry.jitter ?? 0.2));
+  const random = retry.random ?? Math.random;
+  const d = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+  return d * (1 - jitter + jitter * random());
+}
+
 export async function request<T>(config: ClientConfig, args: RequestArgs, options?: CallOptions): Promise<T> {
   const doFetch = config.fetch ?? fetch;
   assertTrustIsHonoured(config, config.fetch);
@@ -304,9 +365,16 @@ export async function request<T>(config: ClientConfig, args: RequestArgs, option
     }
   }
   const attempts = retryAttempts(config, args);
+  const retry = config.retry;
+  const nowFn = retry?.now ?? Date.now;
+  const timeoutMs = options?.timeoutMs;
+  const deadlineAt = timeoutMs !== undefined ? nowFn() + timeoutMs : undefined;
   for (let attempt = 1; ; attempt += 1) {
     const release = await acquireAdmission(config, url);
-    const scope = openCallScope(options);
+    const scope = openCallScope(
+      attempt === 1 || deadlineAt === undefined ? options : { ...options, timeoutMs: deadlineAt - nowFn() },
+    );
+    let delay = 0;
     try {
       const response = await doFetch(url.toString(), {
         method: args.method,
@@ -315,7 +383,7 @@ export async function request<T>(config: ClientConfig, args: RequestArgs, option
         signal: scope.signal,
       });
       if (!response.ok) {
-        throw new HttpError(response.status);
+        throw new HttpError(response.status, response.headers.get("retry-after") ?? undefined);
       }
       if (args.expectBody === false || response.status === 204) {
         return undefined as T;
@@ -324,11 +392,16 @@ export async function request<T>(config: ClientConfig, args: RequestArgs, option
     } catch (error) {
       const failure = scope.failure() ?? error;
       if (attempt >= attempts || !isRetryable(failure)) throw failure;
+      delay = retryDelayMs(retry ?? {}, attempt, failure instanceof HttpError ? failure.retryAfter : undefined);
     } finally {
       scope.dispose();
       release();
     }
-    await pause((config.retry?.delayMs ?? ((n: number) => 100 * n))(attempt));
+    if (options?.signal?.aborted) throw new CancelledError();
+    if (timeoutMs !== undefined && deadlineAt !== undefined && delay >= deadlineAt - nowFn()) {
+      throw new DeadlineExceededError(timeoutMs);
+    }
+    await (retry?.sleep ?? pause)(delay);
     if (options?.signal?.aborted) throw new CancelledError();
   }
 }

@@ -585,7 +585,9 @@ fn runtimes_export_retry_types_and_one_send_loop() {
                 "{client:?}"
             );
             assert!(
-                runtime.contains("throw new HttpError(response.status);"),
+                runtime.contains(
+                    "throw new HttpError(response.status, response.headers.get(\"retry-after\") ?? undefined);"
+                ),
                 "{client:?}"
             );
         }
