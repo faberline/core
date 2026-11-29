@@ -1,7 +1,7 @@
 use super::*;
 use crate::ir::openapi::Spec;
 use crate::ir::operations;
-use crate::{build_type_map, FileBearerScheme, ManagedAuth, PythonTarget};
+use crate::{build_type_map, FileBearerAuth, FileBearerScheme, ManagedAuth, PythonTarget};
 
 fn spec(json: &str) -> Spec {
     serde_json::from_str(json).unwrap()
@@ -523,4 +523,84 @@ fn retry_helpers_are_emitted() {
     ] {
         assert!(out.contains(needle), "missing `{needle}` in:\n{out}");
     }
+}
+
+fn classified_out(auth: Option<&FileBearerAuth>, managed: Option<&ManagedAuth>) -> String {
+    let s = spec(
+        r##"{"paths":{"/r":{"get":{"operationId":"readThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok"}}}}}}"##,
+    );
+    let tm = build_type_map(&s);
+    emit_with(
+        &operations::build(&s),
+        &tm,
+        Some(PythonTarget::Py311),
+        auth,
+        managed,
+    )
+}
+
+#[test]
+fn managed_client_resends_once_on_401_for_a_classified_operation() {
+    let managed = ManagedAuth::new("/etc/ca/ca.crt", [FileBearerScheme::Https]).unwrap();
+    let out = classified_out(None, Some(&managed));
+    for needle in [
+        "_auth_source = _headers is not _base_headers",
+        "def _is_unauthorized(",
+        "def _retry_on_401(",
+        "_auth_retried = False",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?}\n{out}");
+    }
+    assert_eq!(
+        out.matches("_headers = _managed_headers(self._base_url, self._ca_path, _base_headers)")
+            .count(),
+        4,
+        "{out}"
+    );
+    assert!(
+        !out.contains("_retry_deadline_at(self._retry, timeout)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn file_bearer_client_resends_once_on_401_for_a_classified_operation() {
+    let auth =
+        FileBearerAuth::new("/tmp/t", ".svc.cluster.local", [FileBearerScheme::Http]).unwrap();
+    let out = classified_out(Some(&auth), None);
+    assert!(
+        out.contains("_auth_source = _headers is not _base_headers"),
+        "{out}"
+    );
+    assert!(out.contains("_auth_retried = False"), "{out}");
+    assert_eq!(
+        out.matches("_headers = _file_bearer_headers(self._base_url, _base_headers)")
+            .count(),
+        4,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_client_without_auth_has_no_401_resend() {
+    let out = classified_out(None, None);
+    for absent in ["_auth_retried", "_auth_source", "def _is_unauthorized("] {
+        assert!(!out.contains(absent), "unexpected {absent:?}\n{out}");
+    }
+    assert!(
+        out.contains("_retry_deadline_at(self._retry, timeout)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_unclassified_operation_has_no_401_resend() {
+    let out = managed_out();
+    assert!(!out.contains("_auth_retried"), "{out}");
+    assert_eq!(
+        out.matches("_headers = _managed_headers(self._base_url, self._ca_path, _headers)")
+            .count(),
+        2,
+        "{out}"
+    );
 }

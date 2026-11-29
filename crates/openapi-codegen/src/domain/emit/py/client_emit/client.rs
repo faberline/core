@@ -113,7 +113,8 @@ def _managed_context(ca_path: str) -> ssl.SSLContext:
 
 # Runs before every transport call. A managed client has no anonymous mode:
 # every failure here stops the request. Every attempt of a retried call sends
-# the token, and a 401 is never retried (only 429 and 5xx are).
+# the token. After a 401, a safe-read call (or a keyed write) is sent one more
+# time with a fresh token; any other 401 is returned, and an anonymous retry never happens.
 def _managed_headers(base_url: str, ca_path: str, headers: dict[str, Any]) -> dict[str, Any]:
     if urlsplit(base_url).scheme != "https":
         raise ValueError("managed clients accept only https: URLs")
@@ -341,6 +342,42 @@ def _is_retryable(exc: BaseException) -> bool:
 
 "#;
 
+/// The 401 helpers of a client with a token source (`file_bearer` or `managed`).
+/// Emitted after `RETRY_HELPERS`. The clock is `time.monotonic` without a policy,
+/// so a 401 re-send keeps its deadline either way.
+const AUTH_RETRY_HELPERS: &str = r#"def _auth_clock(retry: __RETRY_OPT__) -> Callable[[], float]:
+    return time.monotonic if retry is None else retry.clock
+
+
+def _auth_deadline_at(retry: __RETRY_OPT__, timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    return _auth_clock(retry)() + timeout
+
+
+def _auth_timeout(timeout: float | None, deadline_at: float | None, retry: __RETRY_OPT__) -> float | None:
+    if deadline_at is None:
+        return timeout
+    return max(0.0, deadline_at - _auth_clock(retry)())
+
+
+def _auth_check(retry: __RETRY_OPT__, timeout: float | None, deadline_at: float | None) -> None:
+    if deadline_at is not None and _auth_clock(retry)() >= deadline_at:
+        raise DeadlineExceededError(timeout)
+
+
+def _is_unauthorized(exc: BaseException) -> bool:
+    return getattr(getattr(exc, "response", None), "status_code", None) == 401
+
+
+def _retry_on_401(retry_class: str, headers: Mapping[str, Any]) -> bool:
+    if retry_class == "safe-read":
+        return True
+    return retry_class == "idempotency-key" and any(
+        str(name).casefold() == "idempotency-key" and str(value) != "" for name, value in headers.items()
+    )
+"#;
+
 pub fn emit_with(
     ops: &[OperationIR],
     tm: &TypeMap,
@@ -539,6 +576,11 @@ pub fn emit_with(
             .replace("__EVENT_OPT__", &pymap::optional("asyncio.Event", target)),
     );
     out.push_str(&RETRY_HELPERS.replace("__RETRY_OPT__", &pymap::optional("RetryPolicy", target)));
+    if auth.is_some() || managed.is_some() {
+        out.push_str(
+            &AUTH_RETRY_HELPERS.replace("__RETRY_OPT__", &pymap::optional("RetryPolicy", target)),
+        );
+    }
     if any_ndjson {
         out.push_str(NDJSON_HELPERS);
     }

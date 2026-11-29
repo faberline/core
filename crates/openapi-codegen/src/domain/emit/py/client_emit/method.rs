@@ -166,13 +166,32 @@ pub(super) fn emit_method(
             ));
         }
     }
+    // A retried call with a token source keeps the headers it was built with in
+    // `_base_headers`. A 401 re-send builds fresh headers from them. `_auth_source`
+    // is true when the token source returned a new dict, that is, when it has one.
+    let auth_retry = (file_bearer_auth || managed)
+        && retry_class_literal(ir.retry_class).is_some()
+        && !is_ndjson(ir);
+    if auth_retry {
+        m.push_str("        _base_headers = _headers\n");
+    }
+    let src = if auth_retry {
+        "_base_headers"
+    } else {
+        "_headers"
+    };
     if file_bearer_auth {
-        m.push_str("        _headers = _file_bearer_headers(self._base_url, _headers)\n");
+        m.push_str(&format!(
+            "        _headers = _file_bearer_headers(self._base_url, {src})\n"
+        ));
     }
     if managed {
-        m.push_str(
-            "        _headers = _managed_headers(self._base_url, self._ca_path, _headers)\n",
-        );
+        m.push_str(&format!(
+            "        _headers = _managed_headers(self._base_url, self._ca_path, {src})\n"
+        ));
+    }
+    if auth_retry {
+        m.push_str("        _auth_source = _headers is not _base_headers\n");
     }
 
     let json_arg = if body_ty.is_some() {
@@ -207,6 +226,17 @@ pub(super) fn emit_method(
     }
 
     if let Some(class) = retry_class_literal(ir.retry_class) {
+        if auth_retry {
+            m.push_str(&auth_retry_loop(
+                class,
+                &method_expr,
+                json_arg,
+                is_async,
+                managed,
+                &ret_stmt,
+            ));
+            return m;
+        }
         // A timeout ends the call with DeadlineExceededError. The retry loop sends
         // the request again only for a retryable failure. Each attempt gets the time
         // left before the deadline (`_timeout`), and the wait before a retry is
@@ -269,6 +299,73 @@ pub(super) fn emit_method(
         m.push_str(&format!("        {ret_stmt}\n"));
     }
     m
+}
+
+/// The retry loop of a classified call with a token source. After a 401 the call
+/// is sent once more, with headers built again by the token source, when
+/// `_retry_on_401` allows it and the call has a token source (`_auth_source`). The
+/// re-send does not sleep and uses the time left before the deadline.
+fn auth_retry_loop(
+    class: &str,
+    method_expr: &str,
+    json_arg: &str,
+    is_async: bool,
+    managed: bool,
+    ret_stmt: &str,
+) -> String {
+    let (send, cancel_401, pre_sleep, sleep) = if is_async {
+        (
+            format!("await _call(self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=_timeout), _timeout, cancel_event)"),
+            "                    if cancel_event is not None and cancel_event.is_set():\n                        raise CancelledError()\n".to_string(),
+            "                    if cancel_event is not None and cancel_event.is_set():\n                        raise CancelledError()\n".to_string(),
+            "                    await _async_sleep(self._retry, _delay)\n                    if cancel_event is not None and cancel_event.is_set():\n                        raise CancelledError()\n".to_string(),
+        )
+    } else {
+        (
+            format!("self._client.request({method_expr}, self._base_url + _path, params=_params, headers=_headers{json_arg}, timeout=_timeout)"),
+            String::new(),
+            String::new(),
+            "                    _sync_sleep(self._retry, _delay)\n".to_string(),
+        )
+    };
+    let refresh = if managed {
+        "_managed_headers(self._base_url, self._ca_path, _base_headers)"
+    } else {
+        "_file_bearer_headers(self._base_url, _base_headers)"
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "        _attempts = _retry_attempts(self._retry, \"{class}\", _headers)\n"
+    ));
+    out.push_str("        _attempt = 0\n");
+    out.push_str("        _deadline_at = _auth_deadline_at(self._retry, timeout)\n");
+    out.push_str("        _timeout = timeout\n");
+    out.push_str("        _auth_retried = False\n");
+    out.push_str("        while True:\n");
+    out.push_str("            _attempt += 1\n");
+    out.push_str("            try:\n");
+    out.push_str(&format!("                _resp = {send}\n"));
+    out.push_str("                _resp.raise_for_status()\n");
+    out.push_str("                break\n");
+    out.push_str("            except Exception as _exc:\n");
+    out.push_str("                if _is_timeout(_exc):\n");
+    out.push_str("                    raise DeadlineExceededError(timeout) from _exc\n");
+    out.push_str(&format!(
+        "                if _auth_source and not _auth_retried and _is_unauthorized(_exc) and _retry_on_401(\"{class}\", _headers):\n"
+    ));
+    out.push_str("                    _auth_retried = True\n");
+    out.push_str("                    _auth_check(self._retry, timeout, _deadline_at)\n");
+    out.push_str(&cancel_401);
+    out.push_str(&format!("                    _headers = {refresh}\n"));
+    out.push_str("                else:\n");
+    out.push_str("                    if _attempt >= _attempts or not _is_retryable(_exc):\n");
+    out.push_str("                        raise\n");
+    out.push_str(&pre_sleep);
+    out.push_str("                    _delay = _retry_wait(self._retry, _attempt, _exc, timeout, _deadline_at)\n");
+    out.push_str(&sleep);
+    out.push_str("            _timeout = _auth_timeout(timeout, _deadline_at, self._retry)\n");
+    out.push_str(&format!("        {ret_stmt}\n"));
+    out
 }
 
 /// `(return annotation, return statement)` for the operation's response. An
