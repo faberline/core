@@ -63,11 +63,11 @@ pub fn emit_managed_runtime(http_client: HttpClient, auth: &ManagedAuth) -> Stri
     let body = match http_client {
         HttpClient::Fetch => body.replace(
             "  const doFetch = config.fetch ?? fetch;\n  assertTrustIsHonoured(config, config.fetch);\n  const url = new URL(config.baseUrl + args.path);\n",
-            "  const url = new URL(config.baseUrl + args.path);\n  const managed = await prepareManaged(config, url);\n  const doFetch = config.fetch ?? (await managedFetch(managed.ca, url.hostname));\n  assertTrustIsHonoured(config, config.fetch);\n",
+            "  const url = new URL(config.baseUrl + args.path);\n  let managed = await prepareManaged(config, url);\n  const doFetch = config.fetch ?? (await managedFetch(managed.ca, url.hostname));\n  assertTrustIsHonoured(config, config.fetch);\n",
         ),
         HttpClient::Axios => body.replace(
             "  const instance = config.axios ?? axios.create();\n  assertTrustIsHonoured(config, config.axios);\n  const url = new URL(config.baseUrl + args.path);\n",
-            "  const url = new URL(config.baseUrl + args.path);\n  const managed = await prepareManaged(config, url);\n  const instance = config.axios ?? (await managedAxios(managed.ca, url.hostname));\n  assertTrustIsHonoured(config, config.axios);\n",
+            "  const url = new URL(config.baseUrl + args.path);\n  let managed = await prepareManaged(config, url);\n  const instance = config.axios ?? (await managedAxios(managed.ca, url.hostname));\n  assertTrustIsHonoured(config, config.axios);\n",
         ),
     };
     let body = body
@@ -81,6 +81,13 @@ pub fn emit_managed_runtime(http_client: HttpClient, auth: &ManagedAuth) -> Stri
             "  const headers = { \"Content-Type\": args.ndjsonBody ? \"application/x-ndjson\" : \"application/json\", Accept: accept, ...config.headers, ...args.headers, Authorization: managed.authorization };",
             1,
         );
+    let body = add_401_refresh(
+        &body,
+        http_client,
+        "_config: ClientConfig, _args: RequestArgs",
+        "true",
+        "      managed = await prepareManaged(config, url);\n",
+    );
     format!("{HEADER}{body}")
 }
 
@@ -179,6 +186,13 @@ async function attachFileBearer(
             "  const headers = await attachFileBearer(config.baseUrl, { \"Content-Type\": args.ndjsonBody ? \"application/x-ndjson\" : \"application/json\", Accept: accept, ...config.headers, ...args.headers });",
             1,
         );
+    let body = add_401_refresh(
+        &body,
+        http_client,
+        "config: ClientConfig, args: RequestArgs",
+        "!hasAuthorization({ ...config.headers, ...args.headers }) && fileBearerTargetIsEligible(config.baseUrl)",
+        "",
+    );
 
     match http_client {
         HttpClient::Fetch => body
@@ -204,6 +218,57 @@ async function attachFileBearer(
                 1,
             ),
     }
+}
+
+/// The rule of a 401 re-send: a `safe-read` call, or an `idempotency-key` call
+/// with a non-empty key. It calls `hasTokenSource`, which each token-source
+/// runtime defines in `add_401_refresh`.
+const RETRY_ON_401_HELPER: &str = "/** One 401 re-send is allowed for a `safe-read` call, or an `idempotency-key` call with a non-empty key, when a token source exists. */\nfunction retryOn401(config: ClientConfig, args: RequestArgs): boolean {\n  const allowed =\n    args.retryClass === \"safe-read\" ||\n    (args.retryClass === \"idempotency-key\" && hasIdempotencyKey(config, args));\n  return allowed && hasTokenSource(config, args);\n}\n\n";
+
+/// Adds one 401 re-send with a fresh token to the `request` loop of a runtime
+/// that has a token source. Only those runtimes call this: the plain runtime
+/// keeps its bytes, because the legacy `generate` output is byte-for-byte
+/// unchanged. `params` and `token_source` define `hasTokenSource`. `refresh` is
+/// the line that reads the token again, or empty when each attempt already reads it.
+fn add_401_refresh(
+    body: &str,
+    http_client: HttpClient,
+    params: &str,
+    token_source: &str,
+    refresh: &str,
+) -> String {
+    let (unauthorized, retry_after) = match http_client {
+        HttpClient::Fetch => (
+            "function isUnauthorized(error: unknown): boolean {\n  return error instanceof HttpError && error.status === 401;\n}\n\n",
+            "failure instanceof HttpError ? failure.retryAfter : undefined",
+        ),
+        HttpClient::Axios => (
+            "function isUnauthorized(error: unknown): boolean {\n  return (error as any)?.response?.status === 401;\n}\n\n",
+            "retryAfterOf(failure)",
+        ),
+    };
+    let mut helpers = format!(
+        "/** True when a fresh token can be read for this call. */\nfunction hasTokenSource({params}): boolean {{\n  return {token_source};\n}}\n\n"
+    );
+    helpers.push_str(RETRY_ON_401_HELPER);
+    helpers.push_str(unauthorized);
+    let pause = "function pause(ms: number): Promise<void> {";
+    let loop_head = "  for (let attempt = 1; ; attempt += 1) {\n    const release = await acquireAdmission(config, url);\n";
+    let refresh_loop = format!(
+        "  let authRetried = false;\n  let authRefresh = false;\n  for (let attempt = 1; ; attempt += 1) {{\n    if (authRefresh) {{\n      authRefresh = false;\n{refresh}    }}\n    const release = await acquireAdmission(config, url);\n"
+    );
+    let catch_old = format!(
+        "    }} catch (error) {{\n      const failure = scope.failure() ?? error;\n      if (attempt >= attempts || !isRetryable(failure)) throw failure;\n      delay = retryDelayMs(retry ?? {{}}, attempt, {retry_after});\n    }} finally {{\n"
+    );
+    let catch_new = format!(
+        "    }} catch (error) {{\n      const failure = scope.failure() ?? error;\n      if (!authRetried && isUnauthorized(failure) && retryOn401(config, args)) {{\n        authRetried = true;\n        authRefresh = true;\n      }} else {{\n        if (attempt >= attempts || !isRetryable(failure)) throw failure;\n        delay = retryDelayMs(retry ?? {{}}, attempt, {retry_after});\n      }}\n    }} finally {{\n"
+    );
+    let sleep = "    await (retry?.sleep ?? pause)(delay, options?.signal);\n";
+    let skip_sleep = format!("    if (authRefresh) continue;\n{sleep}");
+    body.replacen(pause, &format!("{helpers}{pause}"), 1)
+        .replacen(loop_head, &refresh_loop, 1)
+        .replacen(&catch_old, &catch_new, 1)
+        .replacen(sleep, &skip_sleep, 1)
 }
 
 const FETCH_RUNTIME: &str = include_str!(concat!(
