@@ -46,6 +46,8 @@ impl RaftNode {
                     candidate: self.id,
                     last_log_index: lli,
                     last_log_term: llt,
+                    pre_vote: false,
+                    leader_transfer: false,
                 }),
             );
         }
@@ -83,6 +85,8 @@ impl RaftNode {
                         candidate: self.id,
                         last_log_index: lli,
                         last_log_term: llt,
+                        pre_vote: false,
+                        leader_transfer: false,
                     }),
                 );
             }
@@ -174,6 +178,7 @@ impl RaftNode {
             RaftMsg::VoteResp(VoteResp {
                 term,
                 granted: grant,
+                pre_vote: false,
             }),
         );
     }

@@ -211,6 +211,7 @@ fn elected_with_old_entry(noop: bool) -> RaftNode {
         RaftMsg::VoteResp(VoteResp {
             term: Term::new(2),
             granted: true,
+            pre_vote: false,
         }),
     );
     assert_eq!(node.role(), Role::Leader);

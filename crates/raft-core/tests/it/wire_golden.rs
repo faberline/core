@@ -116,6 +116,8 @@ fn raft_messages_json_are_pinned() {
             candidate: NodeId::new(1),
             last_log_index: Index::new(9),
             last_log_term: Term::new(2),
+            pre_vote: false,
+            leader_transfer: false,
         },
         r#"{"term":3,"candidate":1,"last_log_index":9,"last_log_term":2}"#,
     );
@@ -123,6 +125,7 @@ fn raft_messages_json_are_pinned() {
         &VoteResp {
             term: Term::new(3),
             granted: true,
+            pre_vote: false,
         },
         r#"{"term":3,"granted":true}"#,
     );
@@ -283,4 +286,43 @@ fn read_round_wire_is_pinned_and_old_encodings_decode() {
     let old_resp: AppendResp =
         serde_json::from_str(r#"{"term":3,"success":false,"match_index":4}"#).unwrap();
     assert_eq!(old_resp.read_round, 0);
+}
+
+#[test]
+fn vote_flags_are_pinned_and_old_json_still_decodes() {
+    pin_json(
+        &VoteReq {
+            term: Term::new(3),
+            candidate: NodeId::new(1),
+            last_log_index: Index::new(9),
+            last_log_term: Term::new(2),
+            pre_vote: true,
+            leader_transfer: false,
+        },
+        r#"{"term":3,"candidate":1,"last_log_index":9,"last_log_term":2,"pre_vote":true}"#,
+    );
+    pin_json(
+        &VoteReq {
+            term: Term::new(3),
+            candidate: NodeId::new(1),
+            last_log_index: Index::new(9),
+            last_log_term: Term::new(2),
+            pre_vote: false,
+            leader_transfer: true,
+        },
+        r#"{"term":3,"candidate":1,"last_log_index":9,"last_log_term":2,"leader_transfer":true}"#,
+    );
+    pin_json(
+        &VoteResp {
+            term: Term::new(3),
+            granted: true,
+            pre_vote: true,
+        },
+        r#"{"term":3,"granted":true,"pre_vote":true}"#,
+    );
+    let old: VoteReq =
+        serde_json::from_str(r#"{"term":3,"candidate":1,"last_log_index":9,"last_log_term":2}"#)
+            .unwrap();
+    assert!(!old.pre_vote);
+    assert!(!old.leader_transfer);
 }

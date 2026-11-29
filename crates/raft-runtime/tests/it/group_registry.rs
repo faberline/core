@@ -433,7 +433,7 @@ async fn row3_unknown_group_refusal_negative_control() {
                 term: Term::new(999),
                 candidate: NodeId::new(99),
                 last_log_index: Index::new(999),
-                last_log_term: Term::new(999),
+                last_log_term: Term::new(999), pre_vote: false, leader_transfer: false,
             }
         }))
         .send()
@@ -912,7 +912,7 @@ async fn row8_foreign_group_single_host_returns_400() {
                 term: Term::new(2),
                 candidate: NodeId::new(1),
                 last_log_index: Index::new(0),
-                last_log_term: Term::new(0),
+                last_log_term: Term::new(0), pre_vote: false, leader_transfer: false,
             }
         }))
         .send()

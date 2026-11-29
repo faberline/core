@@ -349,6 +349,7 @@ fn conflicting_term_at_same_index_drops_only_replaced_uncommitted_permit() {
         RaftMsg::VoteResp(VoteResp {
             term: Term::new(1),
             granted: true,
+            pre_vote: false,
         }),
     );
     let index = node.propose(vec![1]).unwrap();

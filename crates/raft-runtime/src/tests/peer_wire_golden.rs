@@ -49,6 +49,8 @@ fn vote_append_and_timeout_envelopes_are_pinned() {
                 candidate: NodeId::new(1),
                 last_log_index: Index::new(9),
                 last_log_term: Term::new(2),
+                pre_vote: false,
+                leader_transfer: false,
             },
         },
         r#"{"group_id":"orders","from":1,"req":{"term":3,"candidate":1,"last_log_index":9,"last_log_term":2}}"#,
