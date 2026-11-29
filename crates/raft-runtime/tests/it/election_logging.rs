@@ -67,9 +67,16 @@ async fn forced_election_logs_start_vote_and_leader_lines() {
         "raft: vote result received",
         "raft: leader changed",
         "new_leader=Some(",
+        "reason=\"election timeout\"",
+        "ticks_since_leader_message=",
+        "ms_since_leader_message=",
     ] {
         assert!(log.contains(needle), "missing {needle:?} in:\n{log}");
     }
+    assert!(
+        !log.contains("election timeout or timeout-now"),
+        "the old merged reason is still logged in:\n{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

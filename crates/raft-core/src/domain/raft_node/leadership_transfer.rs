@@ -1,4 +1,5 @@
 use super::RaftNode;
+use crate::domain::election_reason::ElectionReason;
 use crate::domain::ids::{Index, NodeId};
 use crate::domain::message::{RaftMsg, TimeoutNowReq};
 use crate::domain::refusal::TransferRefused;
@@ -72,6 +73,6 @@ impl RaftNode {
             self.current_term = req.term;
             self.voted_for = None;
         }
-        self.start_election();
+        self.start_election(ElectionReason::TimeoutNow);
     }
 }

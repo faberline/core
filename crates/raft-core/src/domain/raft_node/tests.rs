@@ -1,7 +1,8 @@
 use super::*;
+use crate::domain::election_reason::ElectionReason;
 use crate::domain::entry::EntryKind;
 use crate::domain::membership::auto_membership;
-use crate::domain::message::{AppendResp, RaftMsg, VoteResp};
+use crate::domain::message::{AppendReq, AppendResp, RaftMsg, TimeoutNowReq, VoteResp};
 use crate::domain::timing::{
     base_election_timeout_ticks, ELECTION_STAGGER_TICKS, ELECTION_TIMEOUT_FLOOR_TICKS,
     HEARTBEAT_INTERVAL_TICKS,
@@ -205,7 +206,7 @@ fn elected_with_old_entry(noop: bool) -> RaftNode {
         command: vec![7],
         kind: EntryKind::Command,
     });
-    node.start_election();
+    node.start_election(ElectionReason::Timeout);
     node.handle(
         NodeId::new(2),
         RaftMsg::VoteResp(VoteResp {
@@ -322,7 +323,7 @@ fn first_election_keeps_the_base_timeout() {
     let membership = auto_membership(3);
     let mut node = RaftNode::new(NodeId::new(1), &membership);
 
-    node.start_election();
+    node.start_election(ElectionReason::Timeout);
 
     assert_eq!(
         node.election_timeout,
@@ -336,8 +337,8 @@ fn retry_election_uses_the_jittered_timeout() {
     let membership = auto_membership(3);
     let mut node = RaftNode::new(NodeId::new(1), &membership);
 
-    node.start_election();
-    node.start_election();
+    node.start_election(ElectionReason::Timeout);
+    node.start_election(ElectionReason::Timeout);
 
     assert_eq!(node.election_timeout, 95);
 }
@@ -348,10 +349,10 @@ fn adjacent_ids_get_different_retry_timeouts() {
     let mut one = RaftNode::new(NodeId::new(1), &membership);
     let mut two = RaftNode::new(NodeId::new(2), &membership);
 
-    one.start_election();
-    one.start_election();
-    two.start_election();
-    two.start_election();
+    one.start_election(ElectionReason::Timeout);
+    one.start_election(ElectionReason::Timeout);
+    two.start_election(ElectionReason::Timeout);
+    two.start_election(ElectionReason::Timeout);
 
     assert_eq!(one.election_timeout, 95);
     assert_eq!(two.election_timeout, 106);
@@ -362,8 +363,8 @@ fn step_down_restores_the_base_timeout() {
     let membership = auto_membership(3);
     let mut node = RaftNode::new(NodeId::new(1), &membership);
 
-    node.start_election();
-    node.start_election();
+    node.start_election(ElectionReason::Timeout);
+    node.start_election(ElectionReason::Timeout);
     assert_ne!(
         node.election_timeout,
         base_election_timeout_ticks(NodeId::new(1))
@@ -382,8 +383,8 @@ fn become_leader_restores_the_base_timeout() {
     let membership = auto_membership(3);
     let mut node = RaftNode::new(NodeId::new(1), &membership);
 
-    node.start_election();
-    node.start_election();
+    node.start_election(ElectionReason::Timeout);
+    node.start_election(ElectionReason::Timeout);
     assert_ne!(
         node.election_timeout,
         base_election_timeout_ticks(NodeId::new(1))
@@ -443,4 +444,86 @@ fn a_second_candidate_cannot_split_the_vote_within_a_stagger() {
         o.to == NodeId::new(1) && matches!(&o.msg, RaftMsg::VoteResp(r) if r.granted)
     }));
     assert_eq!(second.role(), Role::Follower);
+}
+
+#[test]
+fn election_after_timeout_reports_timeout_and_silence() {
+    let membership = auto_membership(3);
+    let id = NodeId::new(1);
+    let mut node = RaftNode::new(id, &membership);
+
+    for _ in 0..base_election_timeout_ticks(id) {
+        node.tick();
+    }
+
+    assert_eq!(node.election_reason(), Some(ElectionReason::Timeout));
+    assert_eq!(
+        node.election_silence_ticks(),
+        base_election_timeout_ticks(id)
+    );
+}
+
+#[test]
+fn timeout_now_reports_timeout_now() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+
+    node.handle(
+        NodeId::new(0),
+        RaftMsg::TimeoutNow(TimeoutNowReq {
+            term: Term::new(0),
+            leader: NodeId::new(0),
+        }),
+    );
+
+    assert_eq!(node.election_reason(), Some(ElectionReason::TimeoutNow));
+}
+
+#[test]
+fn valid_append_resets_leader_silence() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+
+    for _ in 0..10 {
+        node.tick();
+    }
+    node.handle(NodeId::new(2), append_from_leader(Term::new(1)));
+    assert_eq!(node.leader_silence_ticks(), 0);
+
+    for _ in 0..4 {
+        node.tick();
+    }
+    assert_eq!(node.leader_silence_ticks(), 4);
+}
+
+#[test]
+fn stale_append_does_not_reset_leader_silence() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    node.step_down(Term::new(2));
+
+    for _ in 0..10 {
+        node.tick();
+    }
+    node.handle(NodeId::new(2), append_from_leader(Term::new(1)));
+
+    assert_eq!(node.leader_silence_ticks(), 10);
+}
+
+#[test]
+fn election_reason_names_are_fixed() {
+    assert_eq!(ElectionReason::Timeout.as_str(), "election timeout");
+    assert_eq!(ElectionReason::TimeoutNow.as_str(), "timeout-now");
+}
+
+fn append_from_leader(term: Term) -> RaftMsg {
+    RaftMsg::Append(AppendReq {
+        term,
+        leader: NodeId::new(2),
+        prev_log_index: Index::new(0),
+        prev_log_term: Term::new(0),
+        entries: Vec::new(),
+        leader_commit: Index::new(0),
+        read_round: 0,
+    })
 }
