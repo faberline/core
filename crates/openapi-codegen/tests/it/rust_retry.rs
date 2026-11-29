@@ -74,7 +74,7 @@ use generated_retry::client::{CallOptions, CancelToken, Client, ClientError, Ret
 
 fn retrying() -> TransportPolicy {
     TransportPolicy {
-        retry: Some(RetryPolicy { max_attempts: 3, delay: |_| Duration::from_millis(1) }),
+        retry: Some(RetryPolicy { max_attempts: 3, delay: |_| Duration::from_millis(1), ..RetryPolicy::default() }),
         ..TransportPolicy::default()
     }
 }
@@ -315,6 +315,339 @@ serde_json = "1"
     assert_success(&out, "cancel_policy");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cancelled");
     assert_eq!(count.load(Ordering::SeqCst), 1, "cancel sent one request");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A consumer for the bounded policy. It runs one mode on a fake clock and prints
+/// `<outcome>|<sleeps in ns, comma separated>`.
+const RETRY_AFTER_CONSUMER: &str = r#"use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use generated_retry_after::client::{CallOptions, CancelToken, Client, ClientError, RetryClock, RetryPolicy, TransportPolicy};
+
+static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn base() -> Instant {
+    *BASE.get_or_init(Instant::now)
+}
+
+#[derive(Default)]
+struct FakeClock {
+    elapsed: Mutex<Duration>,
+    sleeps: Mutex<Vec<Duration>>,
+    randoms: Mutex<Vec<f64>>,
+    cancel: Mutex<Option<CancelToken>>,
+}
+
+impl std::fmt::Debug for FakeClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakeClock")
+    }
+}
+
+impl RetryClock for FakeClock {
+    fn now(&self) -> Instant {
+        base() + *self.elapsed.lock().unwrap()
+    }
+    fn wall(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(784_111_777) + *self.elapsed.lock().unwrap()
+    }
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+        *self.elapsed.lock().unwrap() += duration;
+        if let Some(token) = self.cancel.lock().unwrap().as_ref() {
+            token.cancel();
+        }
+    }
+    fn random(&self) -> f64 {
+        let mut randoms = self.randoms.lock().unwrap();
+        if randoms.is_empty() { 0.0 } else { randoms.remove(0) }
+    }
+}
+
+fn slow_delay(_attempt: u32) -> Duration {
+    Duration::from_millis(500)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().expect("mode");
+    let base_url = args.next().expect("base url");
+
+    if mode == "defaults" {
+        let d = RetryPolicy::default();
+        println!(
+            "defaults|{} {} {} {} {}",
+            d.max_attempts,
+            d.base_delay.as_nanos(),
+            d.max_delay.as_nanos(),
+            d.jitter,
+            (d.delay)(2).as_nanos()
+        );
+        return;
+    }
+
+    let fake = Arc::new(FakeClock::default());
+    let mut policy = RetryPolicy {
+        max_attempts: 3,
+        jitter: 0.0,
+        clock: fake.clone(),
+        ..RetryPolicy::default()
+    };
+    let mut options = CallOptions::default();
+    match mode.as_str() {
+        "ra_seconds" | "ra_date" | "safe_5xx" | "bad_ra" | "neg_ra" | "no_401" | "no_404" | "no_500" => {}
+        "cap" => policy.max_delay = Duration::from_secs(5),
+        "exponential" => {
+            policy.base_delay = Duration::from_millis(100);
+            policy.max_delay = Duration::from_millis(250);
+        }
+        "jitter" => {
+            policy.base_delay = Duration::from_secs(1);
+            policy.jitter = 0.2;
+            fake.randoms.lock().unwrap().extend([0.0, 0.999]);
+        }
+        "deadline" => options.deadline = Some(Duration::from_secs(1)),
+        "deadline_fits" => options.deadline = Some(Duration::from_secs(10)),
+        "cancel" => {
+            let token = CancelToken::new();
+            *fake.cancel.lock().unwrap() = Some(token.clone());
+            options.cancel = Some(token);
+        }
+        "custom_delay" => policy.delay = slow_delay,
+        other => panic!("unknown mode {other}"),
+    }
+
+    let transport = TransportPolicy {
+        retry: Some(policy),
+        ..TransportPolicy::default()
+    };
+    let client = Client::with_policy(base_url, transport);
+    let outcome = match client.safe_read_with(options) {
+        Ok(pong) => format!("ok {}", pong.ok),
+        Err(ClientError::DeadlineExceeded(_)) => "deadline".to_string(),
+        Err(ClientError::Cancelled) => "cancelled".to_string(),
+        Err(_) => "err".to_string(),
+    };
+    let sleeps: Vec<String> = fake
+        .sleeps
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_nanos().to_string())
+        .collect();
+    println!("{outcome}|{}", sleeps.join(","));
+}
+"#;
+
+/// Like `flaky_server`, but request number `n` gets `replies[n]`. The last reply repeats.
+fn script_server(count: Arc<AtomicUsize>, replies: Vec<Vec<u8>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind script server");
+    let addr = listener.local_addr().expect("script server address");
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept script request");
+            read_head(&mut stream);
+            let seen = count.fetch_add(1, Ordering::SeqCst);
+            stream
+                .write_all(&replies[seen.min(replies.len() - 1)])
+                .expect("write scripted reply");
+        }
+    });
+    addr
+}
+
+/// An HTTP/1.1 reply with no body. `retry_after` adds a `Retry-After` header.
+fn reply(status: &str, retry_after: Option<&str>) -> Vec<u8> {
+    let mut text = format!("HTTP/1.1 {status}\r\n");
+    if let Some(value) = retry_after {
+        text.push_str(&format!("Retry-After: {value}\r\n"));
+    }
+    text.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+    text.into_bytes()
+}
+
+#[test]
+fn generated_rust_client_retry_after() {
+    let root = temp_dir("rust-after");
+    let source = root.join("src");
+    let target = TargetProfile::Rust(RustTarget::Rust2021);
+    let generated =
+        generate_for_target(SPEC, &opts(target), target).expect("generate Rust retry-after client");
+    materialize(&generated, &source);
+    fs::rename(source.join("mod.rs"), source.join("lib.rs")).expect("install Rust lib root");
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "generated_retry_after"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+"#,
+    )
+    .expect("write generated Rust retry-after manifest");
+    fs::write(source.join("main.rs"), RETRY_AFTER_CONSUMER)
+        .expect("write generated Rust retry-after consumer");
+    let build = Command::new("cargo")
+        .arg("build")
+        .arg("--quiet")
+        .arg("--offline")
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output()
+        .expect("spawn cargo build for generated retry-after client");
+    assert_success(&build, "compile generated Rust retry-after client");
+
+    let binary = root.join("target/debug/generated_retry_after");
+
+    // Each case: mode, server replies (the last repeats), expected requests, expected stdout.
+    let ok_reply = FAST_REPLY.to_vec();
+    let cases: Vec<(&str, Vec<Vec<u8>>, usize, &str)> = vec![
+        (
+            "ra_seconds",
+            vec![reply("429 Too Many Requests", Some("2")), ok_reply.clone()],
+            2,
+            "ok true|2000000000",
+        ),
+        (
+            "ra_date",
+            vec![
+                reply(
+                    "429 Too Many Requests",
+                    Some("Sun, 06 Nov 1994 08:49:40 GMT"),
+                ),
+                ok_reply.clone(),
+            ],
+            2,
+            "ok true|3000000000",
+        ),
+        (
+            "safe_5xx",
+            vec![reply("503 Service Unavailable", None), ok_reply.clone()],
+            2,
+            "ok true|100000000",
+        ),
+        (
+            "cap",
+            vec![
+                reply("429 Too Many Requests", Some("3600")),
+                ok_reply.clone(),
+            ],
+            2,
+            "ok true|5000000000",
+        ),
+        (
+            "exponential",
+            vec![reply("503 Service Unavailable", None)],
+            3,
+            "err|100000000,200000000",
+        ),
+        (
+            "deadline",
+            vec![reply("503 Service Unavailable", Some("30"))],
+            1,
+            "deadline|",
+        ),
+        (
+            "deadline_fits",
+            vec![reply("503 Service Unavailable", None), ok_reply.clone()],
+            2,
+            "ok true|100000000",
+        ),
+        (
+            "cancel",
+            vec![reply("503 Service Unavailable", None)],
+            1,
+            "cancelled|100000000",
+        ),
+        ("no_401", vec![reply("401 Unauthorized", None)], 1, "err|"),
+        ("no_404", vec![reply("404 Not Found", None)], 1, "err|"),
+        (
+            "no_500",
+            vec![reply("500 Internal Server Error", None), ok_reply.clone()],
+            1,
+            "err|",
+        ),
+        (
+            "bad_ra",
+            vec![
+                reply("503 Service Unavailable", Some("soon")),
+                ok_reply.clone(),
+            ],
+            2,
+            "ok true|100000000",
+        ),
+        (
+            "neg_ra",
+            vec![reply("429 Too Many Requests", Some("-1")), ok_reply.clone()],
+            2,
+            "ok true|100000000",
+        ),
+        (
+            "custom_delay",
+            vec![reply("503 Service Unavailable", None), ok_reply.clone()],
+            2,
+            "ok true|500000000",
+        ),
+    ];
+    for (mode, replies, expected, stdout) in cases {
+        let count = Arc::new(AtomicUsize::new(0));
+        let addr = script_server(Arc::clone(&count), replies);
+        let out = run(&binary, mode, addr);
+        assert_success(&out, mode);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            stdout,
+            "{mode}"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            expected,
+            "{mode} request count"
+        );
+    }
+
+    // Jitter: base 1 s, jitter 0.2, randoms 0.0 then 0.999. Each delay lies in [d * 0.8, d].
+    let count = Arc::new(AtomicUsize::new(0));
+    let addr = script_server(
+        Arc::clone(&count),
+        vec![reply("503 Service Unavailable", None)],
+    );
+    let out = run(&binary, "jitter", addr);
+    assert_success(&out, "jitter");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (head, nums) = text.split_once('|').expect("jitter output has a separator");
+    assert_eq!(head, "err", "{text}");
+    let sleeps: Vec<u128> = nums
+        .split(',')
+        .map(|n| n.parse().expect("sleep in nanoseconds"))
+        .collect();
+    assert_eq!(sleeps.len(), 2, "{text}");
+    assert!(
+        sleeps[0].abs_diff(800_000_000) <= 1000,
+        "first jitter delay: {text}"
+    );
+    assert!(
+        sleeps[1].abs_diff(1_999_600_000) <= 1000,
+        "second jitter delay: {text}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 3, "jitter request count");
+
+    // The defaults: 3 attempts, base 100 ms, cap 5 s, jitter 0.2, delay(2) = 200 ms. No request.
+    let count = Arc::new(AtomicUsize::new(0));
+    let addr = script_server(Arc::clone(&count), vec![ok_reply.clone()]);
+    let out = run(&binary, "defaults", addr);
+    assert_success(&out, "defaults");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "defaults|3 100000000 5000000000 0.2 200000000"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0, "defaults sent no request");
 
     let _ = fs::remove_dir_all(&root);
 }

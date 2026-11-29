@@ -126,9 +126,14 @@ The extension is opt-in. Calls through the legacy APIs do not read a
 credential. See [current support](STATUS.md) and the
 [dynamic provider outcome](ROADMAP.md#dynamic-request-auth-provider).
 
-No generated client applies an operation-aware retry policy. The planned
-generic hook will expose request metadata and accept an app-supplied policy. It
-will not decide that a service write is safe to retry.
+An operation with `x-retry-class` gets a retry loop in the three clients when the
+app passes a retry policy. The policy reads `Retry-After` (seconds or HTTP date),
+uses a capped exponential delay with jitter, stops at the caller's deadline and
+on cancel, and takes an injectable clock. The defaults are 3 attempts, base
+100 ms, cap 5 s and jitter 0.2. A client with no policy never retries. The
+generator does not decide that a service write is safe to retry and mints no
+idempotency key. See [current support](STATUS.md) and the
+[operation-aware retry outcome](ROADMAP.md#operation-aware-retry-hooks).
 
 ## Understand current output boundaries
 

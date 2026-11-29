@@ -435,3 +435,20 @@ fn the_retry_policy_is_opt_in() {
     assert!(out.contains("pub retry: Option<RetryPolicy>,"), "{out}");
     assert!(out.contains("retry: None,"), "{out}");
 }
+
+#[test]
+fn the_retry_policy_has_a_bounded_backoff_and_a_clock() {
+    let out = render();
+    for needle in [
+        "pub base_delay: Duration,",
+        "pub max_delay: Duration,",
+        "pub jitter: f64,",
+        "pub clock: Arc<dyn RetryClock>,",
+        "pub trait RetryClock",
+        "fn parse_http_date(",
+        "reqwest::header::RETRY_AFTER",
+        "clock.sleep(delay)",
+    ] {
+        assert!(out.contains(needle), "missing `{needle}`: {out}");
+    }
+}
