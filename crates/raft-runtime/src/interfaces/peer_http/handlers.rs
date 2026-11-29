@@ -27,6 +27,7 @@ pub(crate) async fn request_vote(
         return Json(VoteResp {
             term: Term::new(0),
             granted: false,
+            pre_vote: false,
         })
         .into_response();
     }
@@ -35,6 +36,7 @@ pub(crate) async fn request_vote(
         _ => VoteResp {
             term: Term::new(0),
             granted: false,
+            pre_vote: false,
         },
     };
     tracing::info!(

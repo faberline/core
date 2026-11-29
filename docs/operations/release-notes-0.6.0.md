@@ -2,6 +2,10 @@
 
 This page lists the changes from `0.5.0` to `0.6.0`.
 
+## Breaking changes
+
+- raft-core: `VoteReq` has the new public fields `pre_vote` and `leader_transfer`, and `VoteResp` has the new public field `pre_vote` (#706). A struct literal of these types in a downstream crate adds `pre_vote: false, leader_transfer: false` (and `pre_vote: false` for `VoteResp`). The JSON does not change: a `false` field is not written, and old JSON without the fields still decodes. Migration: [raft-core vote flags](../migration/raft-core-vote-flags.md).
+
 ## Added
 
 - openapi-codegen: a Managed profile. `generate_with_auth` with a `GenerationAuth` that holds a `ManagedAuth` emits a TypeScript, Python or Rust client that takes a CA path, accepts only `https:` URLs, reads the fixed token path `/var/run/secrets/kubernetes.io/serviceaccount/token` on every request, fails before any transport call when the token or the CA file is missing or empty, and never retries a 401 without the token. Output of a generation without Managed auth, and of `FileBearerAuth`, does not change (#263).

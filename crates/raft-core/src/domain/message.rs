@@ -9,12 +9,21 @@ pub struct VoteReq {
     pub candidate: NodeId,
     pub last_log_index: Index,
     pub last_log_term: Term,
+    /// True for a pre-vote: the candidate has not raised its term yet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pre_vote: bool,
+    /// True when the vote follows a leadership transfer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leader_transfer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VoteResp {
     pub term: Term,
     pub granted: bool,
+    /// True when this answers a pre-vote.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pre_vote: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +52,10 @@ pub struct AppendResp {
 
 fn is_zero_round(round: &u64) -> bool {
     *round == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Ship a state-machine snapshot to a follower whose needed entries have been

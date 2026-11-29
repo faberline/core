@@ -35,6 +35,8 @@ fn vote_req() -> VoteReq {
         candidate: NodeId::new(1),
         last_log_index: Index::new(9),
         last_log_term: Term::new(2),
+        pre_vote: false,
+        leader_transfer: false,
     }
 }
 

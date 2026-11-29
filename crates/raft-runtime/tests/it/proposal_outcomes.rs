@@ -536,6 +536,7 @@ async fn uncommitted_proposal_superseded_by_leader_change_returns_ambiguous() {
                 VoteResp {
                     term: Term::new(term),
                     granted: true,
+                    pre_vote: false,
                 },
             )
             .await;
@@ -657,6 +658,7 @@ async fn proposal_outcome_after_compaction(replaced: bool) -> (ProposalOutcome, 
                     VoteResp {
                         term: Term::new(term),
                         granted: true,
+                        pre_vote: false,
                     },
                 )
                 .await;
@@ -874,6 +876,7 @@ async fn forwarded_proposal_superseded_by_leader_change_does_not_complete() {
                     VoteResp {
                         term: Term::new(term),
                         granted: true,
+                        pre_vote: false,
                     },
                 )
                 .await;
