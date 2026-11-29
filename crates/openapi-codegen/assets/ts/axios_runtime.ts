@@ -214,8 +214,12 @@ export interface RetryPolicy {
   jitter?: number;
   /** Clock in ms since the epoch, for `Retry-After` dates and the deadline. Default `Date.now`. */
   now?: () => number;
-  /** Waits one retry delay, in ms. Default: a timer. Set it in tests. */
-  sleep?: (ms: number) => Promise<void>;
+  /**
+   * Waits one retry delay, in ms. Default: a timer. Set it in tests. The second
+   * argument is the `signal` of the call options, so that a custom sleeper can
+   * stop when the call is cancelled.
+   */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Random source in [0, 1) for the jitter. Default `Math.random`. */
   random?: () => number;
 }
@@ -393,7 +397,7 @@ export async function request<T>(config: ClientConfig, args: RequestArgs, option
     if (timeoutMs !== undefined && deadlineAt !== undefined && delay >= deadlineAt - nowFn()) {
       throw new DeadlineExceededError(timeoutMs);
     }
-    await (retry?.sleep ?? pause)(delay);
+    await (retry?.sleep ?? pause)(delay, options?.signal);
     if (options?.signal?.aborted) throw new CancelledError();
   }
 }
