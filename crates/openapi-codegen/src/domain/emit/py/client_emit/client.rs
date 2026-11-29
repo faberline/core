@@ -226,12 +226,33 @@ const RETRY_HELPERS: &str = r#"def _default_delay(attempt: int) -> float:
 @dataclass(frozen=True)
 class RetryPolicy:
     """Opt-in retry. Without a policy a call is sent once. Only an operation
-    whose `x-retry-class` allows it is retried."""
+    whose `x-retry-class` allows it is retried.
+
+    A `Retry-After` header (seconds or HTTP date) sets the wait, capped by
+    `max_delay`; it is never jittered. Without it the wait is `base_delay`
+    doubled each attempt, capped by `max_delay`, with jitter in
+    `[d * (1 - jitter), d)`. A `delay` callable that is set replaces that
+    backoff. Waits stop at the call's `timeout` deadline and on cancellation.
+    """
 
     #: Total attempts, including the first.
     max_attempts: int = 3
-    #: Seconds to wait after attempt `attempt` (counts from 1). No jitter.
+    #: Seconds to wait after attempt `attempt` (counts from 1). Used only when set.
     delay: Callable[[int], float] = _default_delay
+    #: First backoff wait in seconds; doubles with each attempt.
+    base_delay: float = 0.1
+    #: Cap of every wait, in seconds.
+    max_delay: float = 5.0
+    #: Jitter fraction, clamped into [0, 1] when used.
+    jitter: float = 0.2
+    #: Deadline clock, in seconds.
+    clock: Callable[[], float] = time.monotonic
+    #: Seconds since the epoch; used only to read an HTTP-date Retry-After.
+    wall_clock: Callable[[], float] = time.time
+    #: Jitter source; returns a value in [0, 1).
+    random: Callable[[], float] = _random.random
+    #: Sleeper called with the seconds. None means time.sleep, or asyncio.sleep in the async client.
+    sleep: Any = None
 
 
 _RETRY_STATUSES = frozenset((429, 500, 502, 503, 504))
@@ -248,8 +269,65 @@ def _retry_attempts(retry: __RETRY_OPT__, retry_class: str, headers: Mapping[str
     return max(1, int(retry.max_attempts))
 
 
-def _retry_delay(retry: __RETRY_OPT__, attempt: int) -> float:
-    return 0.0 if retry is None else float(retry.delay(attempt))
+def _parse_retry_after(value: str, now_epoch: float) -> float | None:
+    if re.fullmatch(r"\d+", value):
+        return float(value)
+    if re.fullmatch(r"[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT", value):
+        try:
+            return max(0.0, parsedate_to_datetime(value).timestamp() - now_epoch)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _retry_after_of(exc: BaseException) -> str | None:
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        return None
+    for name, value in headers.items():
+        if str(name).casefold() == "retry-after":
+            return str(value)
+    return None
+
+
+def _retry_delay(retry: __RETRY_OPT__, attempt: int, retry_after: str | None) -> float:
+    parsed = _parse_retry_after(retry_after, retry.wall_clock()) if retry_after is not None else None
+    if parsed is not None:
+        return min(retry.max_delay, parsed)
+    if retry.delay is not _default_delay:
+        return float(retry.delay(attempt))
+    d = min(retry.max_delay, retry.base_delay * 2 ** (attempt - 1))
+    j = min(1.0, max(0.0, retry.jitter))
+    return d * (1 - j + j * retry.random())
+
+
+def _retry_deadline_at(retry: __RETRY_OPT__, timeout: float | None) -> float | None:
+    if retry is None or timeout is None:
+        return None
+    return retry.clock() + timeout
+
+
+def _retry_timeout(timeout: float | None, deadline_at: float | None, retry: __RETRY_OPT__) -> float | None:
+    if deadline_at is None:
+        return timeout
+    return max(0.0, deadline_at - retry.clock())
+
+
+def _retry_wait(retry: __RETRY_OPT__, attempt: int, exc: BaseException, timeout: float | None, deadline_at: float | None) -> float:
+    delay = _retry_delay(retry, attempt, _retry_after_of(exc))
+    if deadline_at is not None and delay >= deadline_at - retry.clock():
+        raise DeadlineExceededError(timeout)
+    return delay
+
+
+def _sync_sleep(retry: __RETRY_OPT__, delay: float) -> None:
+    (retry.sleep or time.sleep)(delay)
+
+
+async def _async_sleep(retry: __RETRY_OPT__, delay: float) -> None:
+    result = (retry.sleep or asyncio.sleep)(delay)
+    if inspect.isawaitable(result):
+        await result
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -276,11 +354,15 @@ pub fn emit_with(
     out.push_str("import asyncio\n");
     out.push_str("import ssl\n");
     out.push_str("import time\n");
+    out.push_str("import inspect\n");
+    out.push_str("import random as _random\n");
+    out.push_str("import re\n");
     let any_ndjson = ops.iter().any(super::method::is_ndjson);
     if any_ndjson {
         out.push_str("import json\n");
     }
     out.push_str("from dataclasses import dataclass\n");
+    out.push_str("from email.utils import parsedate_to_datetime\n");
     out.push_str("from urllib.parse import urlsplit\n");
     if auth.is_some() {
         out.push_str("from ipaddress import ip_address\n");
