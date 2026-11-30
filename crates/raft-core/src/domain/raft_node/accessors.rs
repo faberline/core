@@ -34,6 +34,10 @@ impl RaftNode {
     pub fn set_leader_noop(&mut self, enabled: bool) {
         self.leader_noop = enabled;
     }
+    /// Turn the pre-vote round and the leader lease on or off. Default off.
+    pub fn set_pre_vote(&mut self, enabled: bool) {
+        self.pre_vote_enabled = enabled;
+    }
     /// Why this node started its last election, if it ever did.
     pub fn election_reason(&self) -> Option<ElectionReason> {
         self.election_reason

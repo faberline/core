@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::election_reason::ElectionReason;
 use crate::domain::entry::EntryKind;
 use crate::domain::membership::auto_membership;
-use crate::domain::message::{AppendReq, AppendResp, RaftMsg, TimeoutNowReq, VoteResp};
+use crate::domain::message::{AppendReq, AppendResp, RaftMsg, TimeoutNowReq, VoteReq, VoteResp};
 use crate::domain::timing::{
     base_election_timeout_ticks, ELECTION_STAGGER_TICKS, ELECTION_TIMEOUT_FLOOR_TICKS,
     HEARTBEAT_INTERVAL_TICKS,
@@ -526,4 +526,107 @@ fn append_from_leader(term: Term) -> RaftMsg {
         leader_commit: Index::new(0),
         read_round: 0,
     })
+}
+
+fn pre_vote_req(term: u64) -> VoteReq {
+    VoteReq {
+        term: Term::new(term),
+        candidate: NodeId::new(2),
+        last_log_index: Index::new(0),
+        last_log_term: Term::new(0),
+        pre_vote: true,
+        leader_transfer: false,
+    }
+}
+
+fn first_vote_resp(node: &mut RaftNode) -> VoteResp {
+    node.take_outgoing()
+        .into_iter()
+        .find_map(|o| match o.msg {
+            RaftMsg::VoteResp(r) => Some(r),
+            _ => None,
+        })
+        .expect("a vote reply")
+}
+
+#[test]
+fn pre_vote_changes_no_state() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    node.set_pre_vote(true);
+
+    node.handle(NodeId::new(2), RaftMsg::Vote(pre_vote_req(5)));
+
+    let resp = first_vote_resp(&mut node);
+    assert!(resp.granted);
+    assert!(resp.pre_vote);
+    assert_eq!(node.current_term(), Term::new(0));
+    assert_eq!(node.voted_for, None);
+    assert_eq!(node.role(), Role::Follower);
+}
+
+#[test]
+fn fresh_lease_refuses_pre_vote_and_vote() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    node.set_pre_vote(true);
+    node.handle(NodeId::new(0), append_from_leader(Term::new(1)));
+    node.take_outgoing();
+    node.tick();
+
+    node.handle(NodeId::new(2), RaftMsg::Vote(pre_vote_req(9)));
+    let resp = first_vote_resp(&mut node);
+    assert!(!resp.granted);
+    assert!(resp.pre_vote);
+
+    let mut real = pre_vote_req(9);
+    real.pre_vote = false;
+    node.handle(NodeId::new(2), RaftMsg::Vote(real.clone()));
+    let resp = first_vote_resp(&mut node);
+    assert!(!resp.granted);
+    assert_eq!(node.current_term(), Term::new(1));
+
+    real.leader_transfer = true;
+    node.handle(NodeId::new(2), RaftMsg::Vote(real));
+    let resp = first_vote_resp(&mut node);
+    assert!(resp.granted);
+    assert_eq!(node.current_term(), Term::new(9));
+}
+
+#[test]
+fn pre_vote_off_keeps_the_plain_election() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    for _ in 0..55 {
+        node.tick();
+    }
+    assert_eq!(node.role(), Role::Candidate);
+    assert_eq!(node.current_term(), Term::new(1));
+}
+
+#[test]
+fn pre_vote_on_asks_first_and_keeps_the_term() {
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    node.set_pre_vote(true);
+    for _ in 0..55 {
+        node.tick();
+    }
+    assert_eq!(node.role(), Role::Follower);
+    assert_eq!(node.current_term(), Term::new(0));
+    let sent: Vec<_> = node.take_outgoing();
+    assert!(sent
+        .iter()
+        .all(|o| matches!(&o.msg, RaftMsg::Vote(v) if v.pre_vote && v.term == Term::new(1))));
+    assert_eq!(sent.len(), 2);
+    node.handle(
+        NodeId::new(0),
+        RaftMsg::VoteResp(VoteResp {
+            term: Term::new(1),
+            granted: true,
+            pre_vote: true,
+        }),
+    );
+    assert_eq!(node.role(), Role::Candidate);
+    assert_eq!(node.current_term(), Term::new(1));
 }

@@ -61,6 +61,8 @@ pub struct RaftNode {
 
     // election
     votes: HashSet<NodeId>,
+    pre_votes: HashSet<NodeId>,
+    pre_vote_enabled: bool,
     election_elapsed: u64,
     election_timeout: u64,
     heartbeat_elapsed: u64,
@@ -127,6 +129,8 @@ impl RaftNode {
             read_acked_round: 0,
             read_acks: HashSet::new(),
             votes: HashSet::new(),
+            pre_votes: HashSet::new(),
+            pre_vote_enabled: false,
             election_elapsed: 0,
             // distinct and 5 ticks apart per node, so one voter times out first and wins before the next one starts.
             election_timeout: base_election_timeout_ticks(id),

@@ -56,6 +56,7 @@ impl RaftHost {
             None => RaftNode::new(id, &membership),
         };
         node.set_leader_noop(true);
+        node.set_pre_vote(true);
         cold_start(&mut node, sm.as_ref(), true).unwrap_or_else(|error| {
             panic!("raft: refuse to start node {id}; committed replay failed: {error}")
         });
