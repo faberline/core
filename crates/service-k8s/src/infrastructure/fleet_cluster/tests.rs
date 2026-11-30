@@ -2,7 +2,8 @@
 //! fake apiserver records every request; each port call runs inside
 //! `spawn_blocking`, because the port calls `Handle::block_on`.
 
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kube::client::Body;
 use serde_json::{json, Value};
@@ -482,4 +483,245 @@ fn api_for_uses_the_plural_the_apiserver_serves() {
     );
     assert_eq!(api_resource("apps/v1", "StatefulSet").group, "apps");
     assert_eq!(api_resource("v1", "ConfigMap").group, "");
+}
+
+// ---- Audit events of the writes (#711) ----
+
+thread_local! {
+    /// The buffer that receives the log lines of the current blocking thread.
+    static CAPTURE: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+}
+
+/// A writer that keeps a line only on a thread that `run_audited` captures.
+/// Every other thread drops its lines.
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|slot| {
+            if let Some(buffer) = slot.borrow().as_ref() {
+                buffer.lock().unwrap().extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadCapture {
+    type Writer = ThreadCapture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ThreadCapture
+    }
+}
+
+/// Install one global `info` subscriber for this test binary. A global
+/// subscriber never comes and goes, so the callsite interest of the audit
+/// events stays stable while the parallel tests run.
+fn install_capture_subscriber() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(ThreadCapture)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("one global subscriber per test binary");
+    });
+}
+
+/// Like `run`, but the call captures the log lines that it writes on its own
+/// blocking thread. Returns the result and the captured text. `cluster` is
+/// `None` for `KubeFleetCluster::new` and `Some(name)` for
+/// `KubeFleetCluster::for_cluster`.
+async fn run_audited<T: Send + 'static>(
+    client: Client,
+    cluster: Option<&'static str>,
+    call: impl FnOnce(&mut KubeFleetCluster) -> T + Send + 'static,
+) -> (T, String) {
+    install_capture_subscriber();
+    let buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = buffer.clone();
+    let handle = tokio::runtime::Handle::current();
+    let result = tokio::task::spawn_blocking(move || {
+        CAPTURE.with(|slot| *slot.borrow_mut() = Some(captured));
+        let mut adapter = match cluster {
+            Some(name) => KubeFleetCluster::for_cluster(name, client, handle, None),
+            None => KubeFleetCluster::new(client, handle, None),
+        };
+        let result = call(&mut adapter);
+        CAPTURE.with(|slot| *slot.borrow_mut() = None);
+        result
+    })
+    .await
+    .unwrap();
+    let text = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
+    (result, text)
+}
+
+/// The audit lines of a captured text.
+fn audit_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("fleet_audit"))
+        .collect()
+}
+
+/// Assert that the text holds exactly one audit line for `verb` with `outcome`.
+fn assert_one_audit_line(text: &str, verb: &str, outcome: &str) {
+    let lines = audit_lines(text);
+    assert_eq!(lines.len(), 1, "audit lines: {text}");
+    assert!(lines[0].contains(&format!("verb={verb}")), "{}", lines[0]);
+    assert!(lines[0].contains(outcome), "{}", lines[0]);
+}
+
+// 13. Apply, adopt and delete each log one event; the hash and the manager are not logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_adopt_and_delete_each_emit_one_audit_event() {
+    let (client, _seen) = fake(|_, _| (200, sts("web", "tenant-a", Some("fleet-a"), Some("h1"))));
+    let (apply, apply_text) = run_audited(client, None, move |cluster| {
+        cluster.apply(&key("web"), &json!({}), "h1", "fleet-a", "faberline-fleet")
+    })
+    .await;
+    assert!(apply.is_ok(), "apply: {apply:?}");
+
+    let (client, _seen) = fake(|_, _| (200, sts("web", "tenant-a", Some("fleet-a"), Some("h1"))));
+    let (adopt, adopt_text) = run_audited(client, None, move |cluster| {
+        cluster.adopt(&key("web"), "h1", "fleet-a")
+    })
+    .await;
+    assert!(adopt.is_ok(), "adopt: {adopt:?}");
+
+    let (client, _seen) = fake(|_, _| (200, sts("web", "tenant-a", Some("fleet-a"), Some("h1"))));
+    let (delete, delete_text) =
+        run_audited(client, None, move |cluster| cluster.delete(&key("web"))).await;
+    assert!(delete.is_ok(), "delete: {delete:?}");
+
+    for (text, verb) in [
+        (&apply_text, "apply"),
+        (&adopt_text, "adopt"),
+        (&delete_text, "delete"),
+    ] {
+        let lines = audit_lines(text);
+        assert_eq!(lines.len(), 1, "{verb}: {text}");
+        let line = lines[0];
+        assert!(line.contains("cluster=local"), "{line}");
+        assert!(line.contains(&format!("verb={verb}")), "{line}");
+        assert!(
+            line.contains("key=apps/v1/StatefulSet/tenant-a/web"),
+            "{line}"
+        );
+        assert!(line.contains("ok=true"), "{line}");
+        if verb != "delete" {
+            assert!(line.contains("owner=fleet-a"), "{line}");
+        }
+        assert!(
+            !text.contains("h1") && !text.contains("faberline-fleet"),
+            "the hash and the manager are not logged: {text}"
+        );
+    }
+}
+
+// 14. A failed write logs ok=false; a 404 on delete is a done write, so ok=true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_write_emits_ok_false() {
+    let (client, _seen) = fake(|_, _| (500, internal()));
+    let (apply, text) = run_audited(client, None, move |cluster| {
+        cluster.apply(&key("web"), &json!({}), "h1", "fleet-a", "faberline-fleet")
+    })
+    .await;
+    assert!(apply.is_err(), "apply: {apply:?}");
+    assert_one_audit_line(&text, "apply", "ok=false");
+
+    let (client, _seen) = fake(|_, _| (500, internal()));
+    let (adopt, text) = run_audited(client, None, move |cluster| {
+        cluster.adopt(&key("web"), "h1", "fleet-a")
+    })
+    .await;
+    assert!(adopt.is_err(), "adopt: {adopt:?}");
+    assert_one_audit_line(&text, "adopt", "ok=false");
+
+    let (client, _seen) = fake(|_, _| (404, not_found()));
+    let (gone, text) = run_audited(client, None, move |cluster| cluster.delete(&key("web"))).await;
+    assert!(gone.is_ok(), "delete of a missing child: {gone:?}");
+    assert_one_audit_line(&text, "delete", "ok=true");
+
+    let (client, _seen) = fake(|_, _| (500, internal()));
+    let (failed, text) =
+        run_audited(client, None, move |cluster| cluster.delete(&key("web"))).await;
+    assert!(failed.is_err(), "delete: {failed:?}");
+    assert_one_audit_line(&text, "delete", "ok=false");
+}
+
+// 15. A named cluster writes the same requests and logs its own name; reads log nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_cluster_adapter_observes_like_the_local_one() {
+    let (client, seen_edge) =
+        fake(|_, _| (200, sts("web", "tenant-a", Some("fleet-a"), Some("h1"))));
+    let (edge, edge_text) = run_audited(client, Some("edge-1"), move |cluster| {
+        cluster.apply(
+            &key("web"),
+            &json!({"replicas": 1}),
+            "h1",
+            "fleet-a",
+            "faberline-fleet",
+        )
+    })
+    .await;
+    assert!(edge.is_ok(), "edge apply: {edge:?}");
+    assert_one_audit_line(&edge_text, "apply", "ok=true");
+    assert!(
+        audit_lines(&edge_text)[0].contains("cluster=edge-1"),
+        "{edge_text}"
+    );
+
+    let (client, seen_local) =
+        fake(|_, _| (200, sts("web", "tenant-a", Some("fleet-a"), Some("h1"))));
+    let (local, local_text) = run_audited(client, None, move |cluster| {
+        cluster.apply(
+            &key("web"),
+            &json!({"replicas": 1}),
+            "h1",
+            "fleet-a",
+            "faberline-fleet",
+        )
+    })
+    .await;
+    assert!(local.is_ok(), "local apply: {local:?}");
+    assert!(
+        audit_lines(&local_text)[0].contains("cluster=local"),
+        "{local_text}"
+    );
+
+    let edge_requests = seen_edge.lock().unwrap().clone();
+    let local_requests = seen_local.lock().unwrap().clone();
+    assert_eq!(edge_requests.len(), local_requests.len());
+    for (edge_req, local_req) in edge_requests.iter().zip(local_requests.iter()) {
+        assert_eq!(edge_req.method, local_req.method);
+        assert_eq!(edge_req.path, local_req.path);
+        assert_eq!(edge_req.query, local_req.query);
+        assert_eq!(edge_req.content_type, local_req.content_type);
+        assert_eq!(edge_req.body, local_req.body);
+    }
+
+    let (client, _seen) = fake(|_, path| {
+        if path.ends_with("/statefulsets") {
+            (200, list_of(Vec::new()))
+        } else {
+            (200, sts("a", "tenant-a", Some("fleet-a"), Some("h1")))
+        }
+    });
+    let (read, read_text) = run_audited(client, Some("edge-1"), move |cluster| {
+        cluster.observed("fleet-a", &[key("a")])
+    })
+    .await;
+    assert!(read.is_ok(), "observed: {read:?}");
+    assert!(
+        audit_lines(&read_text).is_empty(),
+        "reads log nothing: {read_text}"
+    );
 }
