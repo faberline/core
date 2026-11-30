@@ -14,6 +14,8 @@ use crate::domain::fleet::{ChildKey, ObservedChild, Ownership};
 pub const FLEET_OWNER_LABEL: &str = "faberline.dev/fleet-owner";
 /// Annotation that carries the desired-state hash of a child.
 pub const FLEET_HASH_ANNOTATION: &str = "faberline.dev/desired-hash";
+/// Cluster name of the adapter that [`KubeFleetCluster::new`] creates.
+pub const LOCAL_CLUSTER_NAME: &str = "local";
 
 /// The kube adapter of [`FleetCluster`].
 ///
@@ -27,11 +29,25 @@ pub struct KubeFleetCluster {
     /// `Some(list)` lists only in `list` and in the namespaces of the keys
     /// (a namespaced Role is enough).
     namespaces: Option<Vec<String>>,
+    /// Name of the cluster that this adapter writes to; `local` for `new`.
+    cluster_name: String,
 }
 
 impl KubeFleetCluster {
-    /// Create the adapter. See the struct docs for the `namespaces` rule.
+    /// Create the adapter for the local cluster. See the struct docs for the
+    /// `namespaces` rule.
     pub fn new(
+        client: Client,
+        handle: tokio::runtime::Handle,
+        namespaces: Option<Vec<String>>,
+    ) -> Self {
+        Self::for_cluster(LOCAL_CLUSTER_NAME, client, handle, namespaces)
+    }
+
+    /// Create the adapter for the cluster named `cluster_name`. The name is
+    /// written to every audit event of the writes.
+    pub fn for_cluster(
+        cluster_name: impl Into<String>,
         client: Client,
         handle: tokio::runtime::Handle,
         namespaces: Option<Vec<String>>,
@@ -40,6 +56,7 @@ impl KubeFleetCluster {
             client,
             handle,
             namespaces,
+            cluster_name: cluster_name.into(),
         }
     }
 
@@ -49,6 +66,21 @@ impl KubeFleetCluster {
             Some(namespace) => Api::namespaced_with(self.client.clone(), namespace, &resource),
             None => Api::all_with(self.client.clone(), &resource),
         }
+    }
+
+    /// Emit exactly one audit event for a write. It holds the cluster, the
+    /// verb, the key, the owner and the outcome, never the spec, the patch or
+    /// a token.
+    fn audit(&self, verb: &str, key: &ChildKey, owner: &str, ok: bool) {
+        tracing::info!(
+            target: "fleet_audit",
+            cluster = %self.cluster_name,
+            verb = %verb,
+            key = %key,
+            owner = %owner,
+            ok = ok,
+            "fleet write"
+        );
     }
 }
 
@@ -169,14 +201,17 @@ impl FleetCluster for KubeFleetCluster {
             "metadata": Value::Object(metadata),
             "spec": spec,
         });
-        self.handle
+        let result = self
+            .handle
             .block_on(self.api_for(key).patch(
                 &key.name,
                 &PatchParams::apply(manager).force(),
                 &Patch::Apply(&object),
             ))
             .map(|_| ())
-            .map_err(|error| err("apply", key, error))
+            .map_err(|error| err("apply", key, error));
+        self.audit("apply", key, owner, result.is_ok());
+        result
     }
 
     fn adopt(
@@ -191,25 +226,31 @@ impl FleetCluster for KubeFleetCluster {
                 "annotations": { (FLEET_HASH_ANNOTATION): desired_hash },
             }
         });
-        self.handle
+        let result = self
+            .handle
             .block_on(self.api_for(key).patch(
                 &key.name,
                 &PatchParams::default(),
                 &Patch::Merge(patch),
             ))
             .map(|_| ())
-            .map_err(|error| err("adopt", key, error))
+            .map_err(|error| err("adopt", key, error));
+        self.audit("adopt", key, owner, result.is_ok());
+        result
     }
 
     fn delete(&mut self, key: &ChildKey) -> Result<(), FleetClusterError> {
-        match self.handle.block_on(
+        let result = match self.handle.block_on(
             self.api_for(key)
                 .delete(&key.name, &DeleteParams::default()),
         ) {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
             Err(error) => Err(err("delete", key, error)),
-        }
+        };
+        // The port has no owner argument on delete.
+        self.audit("delete", key, "", result.is_ok());
+        result
     }
 
     fn is_ready(&mut self, key: &ChildKey) -> Result<bool, FleetClusterError> {
