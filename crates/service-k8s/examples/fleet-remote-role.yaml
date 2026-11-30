@@ -1,0 +1,32 @@
+# Fleet RBAC for ONE namespace in a REMOTE target cluster (example).
+# Apply this file to the TARGET cluster only. The owner of the target cluster
+# makes the namespace and applies this file; the controller does not make
+# namespaces or Roles.
+# Replace tape-app (the target namespace) with your own namespace, and replace
+# fleet-controller@example-project.iam.gserviceaccount.com (the Google identity
+# of the controller) with your own value.
+# This file grants no cluster-wide right: it holds only Role and RoleBinding.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fleet-children
+  namespace: tape-app
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fleet-children
+  namespace: tape-app
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fleet-children
+subjects:
+  - kind: User
+    name: fleet-controller@example-project.iam.gserviceaccount.com
+    apiGroup: rbac.authorization.k8s.io
