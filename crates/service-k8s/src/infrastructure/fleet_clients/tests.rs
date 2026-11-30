@@ -10,6 +10,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
+use crate::api::fleet::FleetClusterCredential;
 
 /// A local client whose apiserver always answers 500. The tests never send a request.
 fn local_client() -> Client {
@@ -187,10 +188,7 @@ fn access_token_reads_the_field_and_rejects_a_missing_or_empty_one() {
 
 /// Serves one HTTP answer on a local port. Returns the endpoint and a task that
 /// gives the request text it read.
-async fn serve_once(
-    status: &str,
-    body: &str,
-) -> (String, tokio::task::JoinHandle<String>) {
+async fn serve_once(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let answer = format!(
@@ -217,11 +215,8 @@ async fn serve_once(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_token_source_reads_the_token_with_the_metadata_header() {
-    let (endpoint, request) = serve_once(
-        "200 OK",
-        r#"{"access_token":"tok-1","expires_in":3600}"#,
-    )
-    .await;
+    let (endpoint, request) =
+        serve_once("200 OK", r#"{"access_token":"tok-1","expires_in":3600}"#).await;
     let source = MetadataTokenSource::with_endpoint(tokio::runtime::Handle::current(), endpoint);
     let token = tokio::task::spawn_blocking(move || source.token())
         .await

@@ -164,6 +164,10 @@ pub use infrastructure::access_kubernetes_store::{KubernetesAccessStore, ACCESS_
 #[cfg(feature = "controller")]
 pub use infrastructure::access_store::InMemoryAccessStore;
 #[cfg(feature = "controller")]
+pub use infrastructure::fleet_clients::{
+    KubeFleetClusters, MetadataTokenSource, TokenSource, GKE_METADATA_TOKEN_URL,
+};
+#[cfg(feature = "controller")]
 pub use infrastructure::fleet_cluster::{
     KubeFleetCluster, FLEET_HASH_ANNOTATION, FLEET_OWNER_LABEL,
 };
