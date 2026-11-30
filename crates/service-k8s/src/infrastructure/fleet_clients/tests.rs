@@ -26,6 +26,22 @@ fn local_client() -> Client {
     Client::new(service, "default")
 }
 
+/// The message of a cluster port error. Panics when the port gave a cluster.
+fn cluster_error(result: Result<&mut dyn FleetCluster, FleetClusterError>) -> String {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(error) => error.0,
+    }
+}
+
+/// The text of an error. Panics when the call succeeded.
+fn text_error<T>(result: Result<T, String>) -> String {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(error) => error,
+    }
+}
+
 fn b64(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(text)
 }
@@ -88,7 +104,7 @@ async fn unknown_cluster_name_is_an_error() {
         &[],
         Arc::new(CountingToken(count.clone())),
     );
-    let message = clusters.cluster("east").err().expect("an error").0;
+    let message = cluster_error(clusters.cluster("east"));
     assert!(message.contains("east"), "{message}");
     assert!(message.contains("not in the registry"), "{message}");
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -104,7 +120,7 @@ async fn token_error_is_returned_as_cluster_error_with_the_cluster_name() {
         &registry,
         Arc::new(FailingToken),
     );
-    let message = clusters.cluster("east").err().expect("an error").0;
+    let message = cluster_error(clusters.cluster("east"));
     assert!(message.contains("east"), "{message}");
     assert!(message.contains("no pod identity"), "{message}");
 }
@@ -115,7 +131,7 @@ async fn bad_certificate_authority_data_is_an_error() {
     let no_certificate = b64("hello");
     let bad_block = b64("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n");
     for ca in [not_base64, no_certificate, bad_block] {
-        let error = pem_to_der(Some(ca.as_str())).err().expect("an error");
+        let error = text_error(pem_to_der(Some(ca.as_str())));
         assert!(error.starts_with("certificateAuthorityData"), "{error}");
 
         let registry = [east("http://127.0.0.1:9", Some(ca.as_str()))];
@@ -127,7 +143,7 @@ async fn bad_certificate_authority_data_is_an_error() {
             &registry,
             Arc::new(CountingToken(count)),
         );
-        let message = clusters.cluster("east").err().expect("an error").0;
+        let message = cluster_error(clusters.cluster("east"));
         assert!(message.contains("east"), "{message}");
         assert!(message.contains("certificateAuthorityData"), "{message}");
     }
@@ -169,7 +185,7 @@ async fn a_bad_server_url_is_an_error_with_the_cluster_name() {
         &registry,
         Arc::new(CountingToken(Arc::new(AtomicUsize::new(0)))),
     );
-    let message = clusters.cluster("east").err().expect("an error").0;
+    let message = cluster_error(clusters.cluster("east"));
     assert!(message.contains("east"), "{message}");
     assert!(message.contains("bad server url"), "{message}");
 }
@@ -181,7 +197,7 @@ fn access_token_reads_the_field_and_rejects_a_missing_or_empty_one() {
         Ok("tok-1".to_string())
     );
     for body in [json!({}), json!({"access_token": ""})] {
-        let error = access_token(&body).err().expect("an error");
+        let error = text_error(access_token(&body));
         assert!(error.contains("no access_token"), "{error}");
     }
 }
@@ -232,28 +248,25 @@ async fn metadata_token_source_error_texts_hold_no_body() {
 
     let (endpoint, _request) = serve_once("500 Internal Server Error", "secret-body").await;
     let source = MetadataTokenSource::with_endpoint(handle.clone(), endpoint);
-    let error = tokio::task::spawn_blocking(move || source.token())
+    let result = tokio::task::spawn_blocking(move || source.token())
         .await
-        .unwrap()
-        .err()
-        .expect("an error");
+        .unwrap();
+    let error = text_error(result);
     assert!(error.contains("status 500"), "{error}");
     assert!(!error.contains("secret-body"), "{error}");
 
     let source = MetadataTokenSource::with_endpoint(handle.clone(), "http://127.0.0.1:9/token");
-    let error = tokio::task::spawn_blocking(move || source.token())
+    let result = tokio::task::spawn_blocking(move || source.token())
         .await
-        .unwrap()
-        .err()
-        .expect("an error");
+        .unwrap();
+    let error = text_error(result);
     assert!(error.contains("request failed"), "{error}");
 
     let (endpoint, _request) = serve_once("200 OK", "not json").await;
     let source = MetadataTokenSource::with_endpoint(handle, endpoint);
-    let error = tokio::task::spawn_blocking(move || source.token())
+    let result = tokio::task::spawn_blocking(move || source.token())
         .await
-        .unwrap()
-        .err()
-        .expect("an error");
+        .unwrap();
+    let error = text_error(result);
     assert!(error.contains("not JSON"), "{error}");
 }
