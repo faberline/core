@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::RaftNode;
 use crate::domain::election_reason::ElectionReason;
 use crate::domain::entry::{EntryKind, RaftEntry};
@@ -30,6 +32,7 @@ impl RaftNode {
         self.leader_id = None;
         self.votes.clear();
         self.votes.insert(self.id);
+        self.pre_votes.clear();
         self.election_elapsed = 0;
         // A candidate is not a leader, so it resets the heartbeat clock itself;
         // otherwise its first vote resend would come at tick 1, not at the interval.
@@ -50,7 +53,7 @@ impl RaftNode {
                     last_log_index: lli,
                     last_log_term: llt,
                     pre_vote: false,
-                    leader_transfer: false,
+                    leader_transfer: self.election_reason == Some(ElectionReason::TimeoutNow),
                 }),
             );
         }
@@ -89,33 +92,68 @@ impl RaftNode {
                         last_log_index: lli,
                         last_log_term: llt,
                         pre_vote: false,
-                        leader_transfer: false,
+                        leader_transfer: self.election_reason == Some(ElectionReason::TimeoutNow),
                     }),
                 );
             }
         }
     }
 
-    fn maybe_become_leader(&mut self) {
-        if self.role != Role::Candidate {
-            return;
-        }
-        let incoming_granted = self
-            .votes
+    fn quorum_of(&self, set: &HashSet<NodeId>) -> bool {
+        let incoming_granted = set
             .iter()
             .filter(|v| self.conf_state.membership.voters().contains(v))
             .count();
         let incoming_maj = self.conf_state.membership.voters().len() / 2 + 1;
         let outgoing_satisfied = match &self.conf_state.outgoing {
             Some(outgoing) => {
-                let outgoing_granted = self.votes.iter().filter(|v| outgoing.contains(v)).count();
+                let outgoing_granted = set.iter().filter(|v| outgoing.contains(v)).count();
                 let outgoing_maj = outgoing.len() / 2 + 1;
                 outgoing_granted >= outgoing_maj
             }
             None => true,
         };
-        if incoming_granted >= incoming_maj && outgoing_satisfied {
+        incoming_granted >= incoming_maj && outgoing_satisfied
+    }
+
+    fn maybe_become_leader(&mut self) {
+        if self.role != Role::Candidate {
+            return;
+        }
+        if self.quorum_of(&self.votes) {
             self.become_leader();
+        }
+    }
+
+    fn lease_fresh(&self) -> bool {
+        self.pre_vote_enabled
+            && (self.role != Role::Leader || !self.peers.is_empty())
+            && self.leader_heard
+            && self.leader_silence < ELECTION_TIMEOUT_FLOOR_TICKS
+    }
+
+    pub(super) fn start_pre_vote(&mut self) {
+        self.pre_votes.clear();
+        self.pre_votes.insert(self.id);
+        self.election_elapsed = 0;
+        let (lli, llt) = (self.last_index(), self.last_term());
+        let term = self.current_term.next();
+        for v in self.vote_peers() {
+            self.send(
+                v,
+                RaftMsg::Vote(VoteReq {
+                    term,
+                    candidate: self.id,
+                    last_log_index: lli,
+                    last_log_term: llt,
+                    pre_vote: true,
+                    leader_transfer: false,
+                }),
+            );
+        }
+        if self.quorum_of(&self.pre_votes) {
+            self.pre_votes.clear();
+            self.start_election(ElectionReason::Timeout);
         }
     }
 
@@ -131,6 +169,8 @@ impl RaftNode {
             self.match_index.insert(p, Index::new(0));
         }
         self.heartbeat_elapsed = 0;
+        self.leader_heard = true;
+        self.leader_silence = 0;
         self.election_timeout = self.base_election_timeout();
         self.transfer_in_flight = None;
         self.transfer_elapsed = 0;
@@ -163,6 +203,33 @@ impl RaftNode {
     }
 
     pub(super) fn handle_vote(&mut self, from: NodeId, req: VoteReq) {
+        let up_to_date0 = req.last_log_term > self.last_term()
+            || (req.last_log_term == self.last_term() && req.last_log_index >= self.last_index());
+        if req.pre_vote {
+            let grant = req.term > self.current_term && up_to_date0 && !self.lease_fresh();
+            let term = if grant { req.term } else { self.current_term };
+            self.send(
+                from,
+                RaftMsg::VoteResp(VoteResp {
+                    term,
+                    granted: grant,
+                    pre_vote: true,
+                }),
+            );
+            return;
+        }
+        if !req.leader_transfer && self.lease_fresh() && req.term > self.current_term {
+            let term = self.current_term;
+            self.send(
+                from,
+                RaftMsg::VoteResp(VoteResp {
+                    term,
+                    granted: false,
+                    pre_vote: false,
+                }),
+            );
+            return;
+        }
         if req.term > self.current_term {
             self.step_down(req.term);
         }
@@ -187,6 +254,17 @@ impl RaftNode {
     }
 
     pub(super) fn handle_vote_resp(&mut self, from: NodeId, resp: VoteResp) {
+        if resp.pre_vote {
+            if self.role == Role::Follower && resp.granted && resp.term == self.current_term.next()
+            {
+                self.pre_votes.insert(from);
+                if self.quorum_of(&self.pre_votes) {
+                    self.pre_votes.clear();
+                    self.start_election(ElectionReason::Timeout);
+                }
+            }
+            return;
+        }
         if resp.term > self.current_term {
             self.step_down(resp.term);
             return;

@@ -153,6 +153,8 @@ impl RaftNode {
             self.note_read_quorum();
         }
         if resp.success {
+            // A follower answered: the leader keeps its lease.
+            self.leader_silence = 0;
             // Multiple h2 requests to one peer can complete out of order.
             // Replication progress is monotonic: a stale success must never
             // move match_index/next_index behind a newer acknowledgement.

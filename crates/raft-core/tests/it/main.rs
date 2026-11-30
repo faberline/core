@@ -7,6 +7,7 @@ mod joint_promotion;
 mod leader_self_demotion;
 mod leadership_transfer;
 mod learner_admission;
+mod live_leader;
 mod membership_durability;
 mod property_replica_agreement;
 mod read_round;

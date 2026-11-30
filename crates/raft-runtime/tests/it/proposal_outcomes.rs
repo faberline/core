@@ -530,6 +530,16 @@ async fn uncommitted_proposal_superseded_by_leader_change_returns_ambiguous() {
     let start = std::time::Instant::now();
     loop {
         let term = host_current_term(&host);
+        host.step_vote_response(
+            NodeId::new(1),
+            VoteResp {
+                term: Term::new(term + 1),
+                granted: true,
+                pre_vote: true,
+            },
+        )
+        .await;
+        let term = host_current_term(&host);
         if term > 0 {
             host.step_vote_response(
                 NodeId::new(1),
@@ -651,6 +661,16 @@ async fn proposal_outcome_after_compaction(replaced: bool) -> (ProposalOutcome, 
     );
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
+            let term = host_current_term(&host);
+            host.step_vote_response(
+                NodeId::new(1),
+                VoteResp {
+                    term: Term::new(term + 1),
+                    granted: true,
+                    pre_vote: true,
+                },
+            )
+            .await;
             let term = host_current_term(&host);
             if term > 0 {
                 host.step_vote_response(
@@ -868,6 +888,17 @@ async fn forwarded_proposal_superseded_by_leader_change_does_not_complete() {
     // Wait until node 0 campaigns, then grant voter 1's vote so node 0 becomes leader.
     let start = std::time::Instant::now();
     loop {
+        let term = host_current_term(&host0);
+        host0
+            .step_vote_response(
+                NodeId::new(1),
+                VoteResp {
+                    term: Term::new(term + 1),
+                    granted: true,
+                    pre_vote: true,
+                },
+            )
+            .await;
         let term = host_current_term(&host0);
         if term > 0 {
             host0

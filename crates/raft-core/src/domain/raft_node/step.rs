@@ -49,7 +49,11 @@ impl RaftNode {
                 self.resend_votes();
             }
             if self.election_elapsed >= self.election_timeout {
-                self.start_election(ElectionReason::Timeout);
+                if self.role == Role::Candidate || !self.pre_vote_enabled {
+                    self.start_election(ElectionReason::Timeout);
+                } else {
+                    self.start_pre_vote();
+                }
             }
         }
     }
