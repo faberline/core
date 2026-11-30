@@ -19,6 +19,7 @@ mod fleet_multi_cluster;
 mod fleet_plan;
 mod fleet_reconcile;
 mod fleet_registry;
+mod fleet_remote_role_example;
 mod fleet_role_example;
 mod fleet_spec;
 mod gke_drill;

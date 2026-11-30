@@ -118,7 +118,8 @@ phase table orders the outcomes.
 - ID: `shared-fleet-controller`
 - Outcome: The engine runs a watch-driven multi-namespace Fleet controller
   with reusable ownership, adoption, prune, rollout, and status-projection
-  mechanics.
+  mechanics. The controller can also apply children to remote cluster targets
+  (workload identity, direct apply).
 - Boundary: Core owns Fleet ownership, adoption, prune, rollout order, health
   gating, and status. A Fleet entry is a profile instance, so child identity,
   seed objects, and protected fields (such as the shard map) come from the
@@ -131,6 +132,7 @@ phase table orders the outcomes.
   projection, ordered concurrency, and leader failover. Lumen adapter tests
   prove parity for current child objects and protected reshard fields.
 - Tracking: [#639](https://github.com/faberline/core/issues/639).
+- Tracking: [#640](https://github.com/faberline/core/issues/640).
 - Status note: `STATUS.md` keeps this outcome at `Not supported`. Its completion evidence needs a second consumer in another repository, and core cannot prove that alone.
 
 ### Declarative access RBAC convergence

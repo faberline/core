@@ -161,8 +161,7 @@ the leader-gated watch loop for a Fleet custom resource, and
 each listed namespace only, with no cluster-wide list or watch of it. It
 watches the Fleet resource, not its children. Child drift is found by the
 requeue: every 15 seconds (`FLEET_PROGRESS_REQUEUE`) while a rollout runs, and
-every 300 seconds (`FLEET_REPAIR_REQUEUE`) when all entries are ready. A remote
-target cluster is reported `Unreachable` today (see #640).
+every 300 seconds (`FLEET_REPAIR_REQUEUE`) when all entries are ready.
 
 The example [examples/fleet-role.yaml](examples/fleet-role.yaml) holds only
 `Role` and `RoleBinding` objects for one target namespace. It grants no
@@ -172,6 +171,47 @@ The Fleet outcome is not complete. Its second consumer in another repository
 is still open, so `STATUS.md` still lists `shared-fleet-controller` as
 `Not supported`. See the
 [shared Fleet outcome](ROADMAP.md#shared-fleet-controller).
+
+## Remote cluster targets
+
+The `clusters` field lists remote target clusters. Each entry has a server,
+a certificate authority and a workload identity credential:
+
+```yaml
+clusters:
+  - name: uat-1
+    server: https://203.0.113.10
+    certificateAuthorityData: <base64 PEM>
+    credential: WorkloadIdentity
+instances:
+  - target: { cluster: uat-1, namespace: tape-app }
+    spec: { ... }
+```
+
+An entry with `cluster: uat-1` goes to that cluster. An entry with no
+`cluster`, or with `cluster: local`, goes to the control-plane cluster, which
+is the cluster of the controller. The controller applies the rendered child
+directly. No operator runs in the target.
+
+Each remote child has the label `faberline.dev/fleet-owner` and the annotation
+`faberline.dev/desired-hash`. A remote child has no ownerReference, because an
+ownerReference cannot cross clusters. Removing an entry prunes its child.
+Removing a whole cluster from `clusters` leaves its children in place. A
+cluster that cannot be reached gives its entries the phase `Unreachable`. The
+other clusters go on.
+
+Blast radius. A compromise of the control plane reaches every target namespace
+that grants the Role. The Role allows `apps/statefulsets` only (get, list,
+create, patch, delete). So the controller has no RBAC write and no Secret
+write in a target. Every remote write is recorded by the `fleet_audit` log
+target: one event per write, with the cluster, verb, key, owner and outcome.
+The event never holds the spec or a token.
+
+The owner of the target cluster makes the namespace and applies
+[examples/fleet-remote-role.yaml](examples/fleet-remote-role.yaml). The
+controller does not make namespaces or Roles.
+
+Remote cluster targets have no live evidence yet.
 
 The certificate module is a current reusable mechanism. It does not make any
 app operator own certificates until that app composes an issuer, identities,
