@@ -48,6 +48,7 @@ rcgen = { version = "0.13", features = ["pem", "x509-parser"], optional = true }
 x509-parser = { version = "0.17", optional = true }
 sha2 = "0.10"
 base64 = { workspace = true }
+http = { workspace = true }
 time = { version = "0.3", default-features = false }
 # Optional: only the CA Service requester talks to a network.
 reqwest = { workspace = true, optional = true }
@@ -56,7 +57,6 @@ serde_urlencoded = { version = "0.7", optional = true }
 [dev-dependencies]
 e2e-support = { path = "../e2e-support" }
 serde_yaml = { workspace = true }
-http = { workspace = true }
 tower = { workspace = true }
 # The certificate lifecycle tests drive an async loop with no runtime of their
 # own: every future in it is already resolved, so `block_on` is honest here in a
