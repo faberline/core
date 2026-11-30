@@ -16,6 +16,7 @@ use crate::api::fleet::{FleetInstance, FleetSpec, FleetStatus};
 use crate::domain::condition::Condition;
 use crate::domain::fleet::{FleetEntryPhase, FleetEntryStatus, FleetTarget};
 use crate::domain::leadership::Election;
+use crate::infrastructure::fleet_clients::TokenSource;
 use crate::interfaces::operator::WatchScope;
 
 const CHILD_BASE: &str = "/apis/apps/v1/namespaces/tenant-a/statefulsets";
@@ -158,9 +159,19 @@ fn instance(target: FleetTarget, name: &str) -> FleetInstance<Value> {
 
 /// A Fleet object in `tenant-a` with uid `uid-1`, generation 1 and name `fleet-1`.
 fn fleet_obj(instances: Vec<FleetInstance<Value>>, max_concurrent: u32) -> Arc<TestFleet> {
+    fleet_obj_with_clusters(instances, max_concurrent, json!([]))
+}
+
+/// Like `fleet_obj`, with the remote cluster registry `clusters`.
+fn fleet_obj_with_clusters(
+    instances: Vec<FleetInstance<Value>>,
+    max_concurrent: u32,
+    clusters: Value,
+) -> Arc<TestFleet> {
     let fleet: FleetSpec<Value> = serde_json::from_value(json!({
         "instances": serde_json::to_value(&instances).unwrap(),
         "rollout": {"maxConcurrent": max_concurrent},
+        "clusters": clusters,
     }))
     .unwrap();
     let mut obj = TestFleet::new("fleet-1", TestFleetSpec { fleet });
@@ -176,6 +187,24 @@ fn entry(phase: FleetEntryPhase) -> FleetEntryStatus {
         phase,
         observed_hash: None,
         message: None,
+    }
+}
+
+/// Fails every token read: a remote cluster cannot be built.
+struct FailingToken;
+
+impl TokenSource for FailingToken {
+    fn token(&self) -> Result<String, String> {
+        Err("no pod identity".to_string())
+    }
+}
+
+/// Fails the test when anything reads a token.
+struct PanicToken;
+
+impl TokenSource for PanicToken {
+    fn token(&self) -> Result<String, String> {
+        panic!("the token source must not be called")
     }
 }
 
@@ -331,20 +360,28 @@ async fn remote_cluster_entries_are_reported_and_nothing_is_applied() {
         ("PATCH", FLEET_STATUS_PATH) => (200, fleet_body()),
         _ => (500, internal("must not be called")),
     });
-    let obj = fleet_obj(
+    let obj = fleet_obj_with_clusters(
         vec![instance(
             FleetTarget::new(Some("east".to_string()), "tenant-a"),
             "a",
         )],
         1,
+        json!([{"name": "east", "server": "https://east.example"}]),
     );
     let scope = WatchScope::Namespaces(vec!["tenant-a".to_string()]);
 
-    let action = reconcile_fleet_object(client, obj, leader_election(), &scope)
-        .await
-        .expect("the remote entry is reported, not applied");
+    let action = reconcile_fleet_object_with(
+        client,
+        obj,
+        leader_election(),
+        &scope,
+        Arc::new(FailingToken),
+    )
+    .await
+    .expect("the remote entry is reported, not applied");
 
-    assert_eq!(action, Action::requeue(FLEET_REPAIR_REQUEUE));
+    // #685: an Unreachable entry is retried at the progress interval; the shortcut used the repair interval.
+    assert_eq!(action, Action::requeue(FLEET_PROGRESS_REQUEUE));
     assert_eq!(
         log(&seen),
         vec![format!("PATCH {FLEET_STATUS_PATH}")],
@@ -361,13 +398,125 @@ async fn remote_cluster_entries_are_reported_and_nothing_is_applied() {
     );
 }
 
-#[test]
-fn unsupported_cluster_status_is_none_when_every_entry_is_local() {
-    let local: FleetSpec<Value> = serde_json::from_value(json!({
-        "instances": [{"target": {"namespace": "tenant-a"}, "spec": {}}],
-    }))
-    .unwrap();
-    assert_eq!(unsupported_cluster_status(&local, &[], 1, "now"), None);
+// Was a test of unsupported_cluster_status (removed by #685); it now checks the same promise through the new path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_cluster_status_is_none_when_every_entry_is_local() {
+    let (client, seen) = fake(|method, path| match (method, path) {
+        ("GET", p) if p == format!("{CHILD_BASE}/a") => (404, not_found()),
+        ("GET", CHILD_BASE) => (200, statefulset_list()),
+        ("PATCH", p) if p == format!("{CHILD_BASE}/a") => (200, statefulset("a")),
+        ("PATCH", FLEET_STATUS_PATH) => (200, fleet_body()),
+        _ => (404, not_found()),
+    });
+    let obj = fleet_obj(vec![instance(FleetTarget::local("tenant-a"), "a")], 1);
+    let scope = WatchScope::Namespaces(vec!["tenant-a".to_string()]);
+
+    let result =
+        reconcile_fleet_object_with(client, obj, leader_election(), &scope, Arc::new(PanicToken))
+            .await;
+
+    assert!(
+        result.is_ok(),
+        "the local pass must complete, got {result:?}"
+    );
+    let status = last_status_body(&seen);
+    assert_ne!(status["status"]["entries"][0]["phase"], "Unreachable");
+    assert!(
+        log(&seen).contains(&format!("PATCH {CHILD_BASE}/a")),
+        "the local child must be applied, got {:?}",
+        log(&seen)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_entry_whose_cluster_cannot_be_built_is_unreachable_and_local_entries_still_apply() {
+    let (client, seen) = fake(|method, path| match (method, path) {
+        ("GET", p) if p == format!("{CHILD_BASE}/a") || p == format!("{CHILD_BASE}/b") => {
+            (404, not_found())
+        }
+        ("GET", CHILD_BASE) => (200, statefulset_list()),
+        ("PATCH", p) if p == format!("{CHILD_BASE}/a") => (200, statefulset("a")),
+        ("PATCH", FLEET_STATUS_PATH) => (200, fleet_body()),
+        _ => (404, not_found()),
+    });
+    let obj = fleet_obj_with_clusters(
+        vec![
+            instance(FleetTarget::local("tenant-a"), "a"),
+            instance(FleetTarget::new(Some("east".to_string()), "tenant-a"), "b"),
+        ],
+        2,
+        json!([{"name": "east", "server": "https://east.example"}]),
+    );
+    let scope = WatchScope::Namespaces(vec!["tenant-a".to_string()]);
+
+    let result = reconcile_fleet_object_with(
+        client,
+        obj,
+        leader_election(),
+        &scope,
+        Arc::new(FailingToken),
+    )
+    .await;
+
+    assert!(
+        result.is_ok(),
+        "the pass must write its status, got {result:?}"
+    );
+    let requests = log(&seen);
+    assert!(
+        requests.contains(&format!("PATCH {CHILD_BASE}/a")),
+        "the local entry must be applied, got {requests:?}"
+    );
+    assert!(
+        requests.contains(&format!("PATCH {FLEET_STATUS_PATH}")),
+        "the status must be patched, got {requests:?}"
+    );
+    let status = last_status_body(&seen);
+    assert_ne!(status["status"]["entries"][0]["phase"], "Unreachable");
+    assert_eq!(status["status"]["entries"][1]["phase"], "Unreachable");
+    let message = status["status"]["entries"][1]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.contains("east") && message.contains("no pod identity"),
+        "the message must name east and the token error, got {status}"
+    );
+    assert!(
+        !requests.iter().any(|r| r.contains("east")),
+        "no request may name the remote cluster, got {requests:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_for_an_unregistered_cluster_stops_the_pass_before_any_request() {
+    let (client, seen) = fake(|_, _| (500, internal("must not be called")));
+    let obj = fleet_obj(
+        vec![instance(
+            FleetTarget::new(Some("east".to_string()), "tenant-a"),
+            "a",
+        )],
+        1,
+    );
+    let scope = WatchScope::Namespaces(vec!["tenant-a".to_string()]);
+
+    let result =
+        reconcile_fleet_object_with(client, obj, leader_election(), &scope, Arc::new(PanicToken))
+            .await;
+
+    assert!(
+        matches!(result, Err(FleetError::Pass(_))),
+        "expected a pass error, got {result:?}"
+    );
+    let text = format!("{result:?}");
+    assert!(
+        text.contains("UnknownCluster") && text.contains("east"),
+        "expected UnknownCluster for east, got {text}"
+    );
+    assert!(
+        log(&seen).is_empty(),
+        "no request may be made: {:?}",
+        log(&seen)
+    );
 }
 
 #[tokio::test]

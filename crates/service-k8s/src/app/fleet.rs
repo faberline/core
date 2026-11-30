@@ -12,16 +12,15 @@ use kube::runtime::watcher;
 use kube::{Client, ResourceExt};
 use serde_json::json;
 
-use crate::api::fleet::{FleetSpec, FleetStatus};
+use crate::api::fleet::FleetStatus;
 use crate::application::condition::now_rfc3339;
 use crate::application::fleet::{
-    reconcile_fleet_under, FleetChildKind, FleetPassOutcome, FleetService,
+    reconcile_fleet_clusters_under, FleetChildKind, FleetPassOutcome, FleetService,
 };
 use crate::application::operator::leadership::Leadership;
-use crate::domain::condition::Condition;
-use crate::domain::fleet::{FleetEntryPhase, FleetEntryStatus};
+use crate::domain::fleet::FleetEntryPhase;
 use crate::domain::leadership::{Election, LeaderLease};
-use crate::infrastructure::fleet_cluster::KubeFleetCluster;
+use crate::infrastructure::fleet_clients::{KubeFleetClusters, MetadataTokenSource, TokenSource};
 use crate::infrastructure::lease::KubeLease;
 use crate::interfaces::operator::WatchScope;
 
@@ -59,6 +58,19 @@ pub async fn reconcile_fleet_object<F: FleetService>(
     election: Arc<Election>,
     scope: &WatchScope,
 ) -> Result<Action, FleetError> {
+    let token: Arc<dyn TokenSource> =
+        Arc::new(MetadataTokenSource::new(tokio::runtime::Handle::current()));
+    reconcile_fleet_object_with(client, obj, election, scope, token).await
+}
+
+/// Run one pass for obj under election, with the token source of the remote clusters.
+pub(crate) async fn reconcile_fleet_object_with<F: FleetService>(
+    client: Client,
+    obj: Arc<F>,
+    election: Arc<Election>,
+    scope: &WatchScope,
+    token: Arc<dyn TokenSource>,
+) -> Result<Action, FleetError> {
     // The leader gate is the first statement: a follower makes no request.
     let leadership = Leadership::held(election.clone());
     if let Some(requeue) = leadership.follower_requeue() {
@@ -76,11 +88,6 @@ pub async fn reconcile_fleet_object<F: FleetService>(
     let generation = obj.meta().generation.unwrap_or(0);
     let prior = obj.fleet_conditions().to_vec();
 
-    if let Some(status) = unsupported_cluster_status(obj.fleet_spec(), &prior, generation, &now) {
-        patch_status::<F>(&client, &namespace, &name, &status).await?;
-        return Ok(Action::requeue(FLEET_REPAIR_REQUEUE));
-    }
-
     let namespaces = match scope {
         WatchScope::AllNamespaces => None,
         WatchScope::Namespaces(list) => Some(list.clone()),
@@ -97,10 +104,11 @@ pub async fn reconcile_fleet_object<F: FleetService>(
 
     // The adapter blocks on the kube runtime, so the pass runs off the async workers.
     let outcome = tokio::task::spawn_blocking(move || {
-        let mut cluster = KubeFleetCluster::new(cluster_client, handle, namespaces);
-        reconcile_fleet_under(
+        let mut clusters =
+            KubeFleetClusters::new(cluster_client, handle, namespaces, &spec.clusters, token);
+        reconcile_fleet_clusters_under(
             election,
-            &mut cluster,
+            &mut clusters,
             &spec,
             &kind,
             &uid,
@@ -234,48 +242,6 @@ fn requeue_after(status: &FleetStatus) -> Duration {
     } else {
         FLEET_PROGRESS_REQUEUE
     }
-}
-
-/// The status of a Fleet that names a remote cluster, or `None` when every
-/// entry targets the control-plane cluster. A remote entry is reported as
-/// `Unreachable` and nothing is applied to it.
-fn unsupported_cluster_status<S>(
-    spec: &FleetSpec<S>,
-    prior: &[Condition],
-    generation: i64,
-    now: &str,
-) -> Option<FleetStatus> {
-    if spec
-        .instances
-        .iter()
-        .all(|instance| instance.target.cluster_name() == "local")
-    {
-        return None;
-    }
-    let entries = spec
-        .instances
-        .iter()
-        .map(|instance| {
-            let cluster = instance.target.cluster_name();
-            let (phase, message) = if cluster == "local" {
-                (FleetEntryPhase::Pending, None)
-            } else {
-                (
-                    FleetEntryPhase::Unreachable,
-                    Some(format!(
-                        "remote cluster targets are not supported yet: {cluster}"
-                    )),
-                )
-            };
-            FleetEntryStatus {
-                target: instance.target.clone(),
-                phase,
-                observed_hash: None,
-                message,
-            }
-        })
-        .collect();
-    Some(FleetStatus::project(prior, entries, generation, now))
 }
 
 #[cfg(test)]
