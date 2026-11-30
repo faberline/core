@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openapi_codegen::{generate, GenOptions, HttpClient, Lang};
 
@@ -165,6 +165,20 @@ fn slow_server(count: Arc<AtomicUsize>) -> u16 {
     port
 }
 
+/// Waits until `count` reaches `expected`, for at most `patience`. Then it
+/// waits a short quiet time, so that a request sent again is also counted.
+/// Returns the count that it sees last.
+fn settle_count(count: &AtomicUsize, expected: usize, patience: Duration) -> usize {
+    let step = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    while count.load(Ordering::SeqCst) < expected && waited < patience {
+        thread::sleep(step);
+        waited += step;
+    }
+    thread::sleep(Duration::from_millis(100));
+    count.load(Ordering::SeqCst)
+}
+
 /// Answers every request with `{"ok":true}`.
 fn fast_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fast server");
@@ -261,7 +275,7 @@ fn run_contract(label: &str, http_client: HttpClient, axios_stub: bool) {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
     assert_eq!(
-        slow_count.load(Ordering::SeqCst),
+        settle_count(&slow_count, 2, Duration::from_secs(5)),
         2,
         "{label}: one request for the deadline call and one for the cancel call; no re-send"
     );
@@ -284,4 +298,35 @@ fn axios_backend_deadline_and_cancel() {
         return;
     }
     run_contract("axios", HttpClient::Axios, true);
+}
+
+#[test]
+fn settle_count_waits_for_a_late_increment() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let late = Arc::clone(&count);
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        late.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(settle_count(&count, 1, Duration::from_secs(5)), 1);
+    handle.join().expect("increment thread");
+}
+
+#[test]
+fn settle_count_sees_a_request_sent_again() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let again = Arc::clone(&count);
+    let handle = thread::spawn(move || {
+        again.fetch_add(1, Ordering::SeqCst);
+        again.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(settle_count(&count, 1, Duration::from_secs(5)), 2);
+    handle.join().expect("increment thread");
+}
+
+#[test]
+fn settle_count_gives_up_when_the_count_never_comes() {
+    let count = AtomicUsize::new(0);
+    assert_eq!(settle_count(&count, 2, Duration::from_millis(100)), 0);
 }
