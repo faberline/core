@@ -148,7 +148,7 @@ impl TargetProfile {
                 module_system: None,
                 module_resolution: None,
                 strict: None,
-                transport: Some("reqwest-blocking"),
+                transport: Some("reqwest-tokio-block-on"),
                 runtime_dependencies: &["reqwest", "serde", "serde_json", "tokio"],
             },
         }
@@ -268,7 +268,7 @@ mod tests {
 
         let rust = TargetProfile::Rust(RustTarget::Rust2024).requirements();
         assert_eq!(rust.language_standard, "2024");
-        assert_eq!(rust.transport, Some("reqwest-blocking"));
+        assert_eq!(rust.transport, Some("reqwest-tokio-block-on"));
     }
 
     #[test]

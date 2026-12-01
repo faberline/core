@@ -582,7 +582,7 @@ mod tests {
     fn the_target_client_file_has_one_response_definition() {
         let out = generate_for_target(SPEC, &opts(), RustTarget::Rust2021).unwrap();
         let client = file(&out, "client.rs");
-        assert!(client.contains("struct ClientResponse {"), "{client}");
+        assert!(client.contains("enum ClientResponse {"), "{client}");
         assert_eq!(
             client.matches("reqwest::blocking::Response").count(),
             2,

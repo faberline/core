@@ -786,47 +786,208 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
 /// The response type of a client for a target profile. It wraps the transport
 /// response, so generated code names the transport type here only.
 const CLIENT_RESPONSE: &str = r#"/// The response of one request. It is private to the generated client.
+/// `Blocking` is the thread path. `Async` keeps the runtime of its connection,
+/// so the body can be read after the call returns.
 #[derive(Debug)]
-struct ClientResponse {
-    inner: reqwest::blocking::Response,
+enum ClientResponse {
+    Blocking(reqwest::blocking::Response),
+    Async {
+        rt: tokio::runtime::Runtime,
+        resp: reqwest::Response,
+        pending: Vec<u8>,
+        pos: usize,
+    },
 }
 
 #[allow(dead_code)]
 impl ClientResponse {
     fn new(inner: reqwest::blocking::Response) -> Self {
-        Self { inner }
+        Self::Blocking(inner)
+    }
+
+    fn from_async(rt: tokio::runtime::Runtime, resp: reqwest::Response) -> Self {
+        Self::Async { rt, resp, pending: Vec::new(), pos: 0 }
     }
 
     fn status(&self) -> reqwest::StatusCode {
-        self.inner.status()
+        match self {
+            Self::Blocking(inner) => inner.status(),
+            Self::Async { resp, .. } => resp.status(),
+        }
     }
 
     fn headers(&self) -> &reqwest::header::HeaderMap {
-        self.inner.headers()
+        match self {
+            Self::Blocking(inner) => inner.headers(),
+            Self::Async { resp, .. } => resp.headers(),
+        }
     }
 
     fn text(self) -> Result<String, reqwest::Error> {
-        self.inner.text()
+        match self {
+            Self::Blocking(inner) => inner.text(),
+            Self::Async { rt, resp, .. } => rt.block_on(resp.text()),
+        }
     }
 
     fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, reqwest::Error> {
-        self.inner.json()
+        match self {
+            Self::Blocking(inner) => inner.json(),
+            Self::Async { rt, resp, .. } => rt.block_on(resp.json()),
+        }
     }
 
     fn error_for_status(self) -> Result<Self, reqwest::Error> {
-        self.inner.error_for_status().map(Self::new)
+        match self {
+            Self::Blocking(inner) => inner.error_for_status().map(Self::new),
+            Self::Async { rt, resp, pending, pos } => {
+                let resp = resp.error_for_status()?;
+                Ok(Self::Async { rt, resp, pending, pos })
+            }
+        }
     }
 }
 
 impl std::io::Read for ClientResponse {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(&mut self.inner, buf)
+        match self {
+            Self::Blocking(inner) => std::io::Read::read(inner, buf),
+            Self::Async { rt, resp, pending, pos } => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                if *pos >= pending.len() {
+                    pending.clear();
+                    *pos = 0;
+                    match rt.block_on(resp.chunk()) {
+                        Ok(Some(bytes)) => pending.extend_from_slice(&bytes),
+                        Ok(None) => return Ok(0),
+                        Err(err) => return Err(std::io::Error::other(err)),
+                    }
+                }
+                let n = buf.len().min(pending.len() - *pos);
+                buf[..n].copy_from_slice(&pending[*pos..*pos + n]);
+                *pos += n;
+                Ok(n)
+            }
+        }
     }
 }
 "#;
 
+/// The send helpers of a target profile. `send_with_options` runs on the async
+/// client inside a current-thread runtime that the call drives with `block_on`.
+/// A cancel or a deadline drops the future, so the connection closes and no
+/// helper thread is left. A request with a streamed body (no bytes in memory)
+/// keeps the thread path of `send_blocking`. The runtime lives as long as the
+/// response, because the connection tasks run on it. There is one runtime per
+/// call: a current-thread runtime runs one `block_on` at a time, so idle
+/// connections do not outlive a call.
+const SEND_ASYNC: &str = r#"/// Sends one request with a cancel token and a deadline on the async client.
+/// A cancel or a deadline drops the request future, so the connection closes.
+/// A request whose body is a stream keeps the thread path (`send_blocking`).
+#[allow(dead_code)]
+fn send_with_options(http: &reqwest::Client, req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> ClientResult<ClientResponse> {
+    if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(ClientError::Cancelled);
+    }
+    let (blocking, request) = req.build_split();
+    let request = request?;
+    if request.body().is_some_and(|body| body.as_bytes().is_none()) {
+        return send_blocking(blocking, request, options);
+    }
+    drop(blocking);
+    let mut builder = http.request(request.method().clone(), request.url().clone()).headers(request.headers().clone());
+    if let Some(bytes) = request.body().and_then(|body| body.as_bytes()) {
+        builder = builder.body(bytes.to_vec());
+    }
+    if let Some(deadline) = options.deadline {
+        builder = builder.timeout(deadline);
+    }
+    let async_request = builder.build()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| ClientError::Trust(format!("tokio runtime: {err}")))?;
+    let deadline = options.deadline;
+    let cancel = options.cancel.clone();
+    let result = rt.block_on(async {
+        let mut call = std::pin::pin!(http.execute(async_request));
+        let wait = async {
+            loop {
+                match tokio::time::timeout(Duration::from_millis(10), call.as_mut()).await {
+                    Ok(result) => {
+                        return result.map_err(|err| match deadline {
+                            Some(d) if err.is_timeout() => ClientError::DeadlineExceeded(d),
+                            _ => ClientError::Http(err),
+                        });
+                    }
+                    Err(_) => {
+                        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                            return Err(ClientError::Cancelled);
+                        }
+                    }
+                }
+            }
+        };
+        match deadline {
+            Some(d) => tokio::time::timeout(d, wait).await.unwrap_or(Err(ClientError::DeadlineExceeded(d))),
+            None => wait.await,
+        }
+    });
+    result.map(|resp| ClientResponse::from_async(rt, resp))
+}
+
+/// The thread path, for a request whose body is a stream with no bytes in
+/// memory. The blocking send runs on a helper thread and this thread polls the
+/// cancel token; a cancelled request ends when its own timeout ends.
+#[allow(dead_code)]
+fn send_blocking(client: reqwest::blocking::Client, mut request: reqwest::blocking::Request, options: &CallOptions) -> ClientResult<ClientResponse> {
+    *request.timeout_mut() = options.deadline;
+    let send = move || client.execute(request);
+    let result = match options.cancel.clone() {
+        None => send(),
+        Some(cancel) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = tx.send(send()); });
+            loop {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_cancelled() { return Err(ClientError::Cancelled); }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(ClientError::Cancelled),
+                }
+            }
+        }
+    };
+    result.map(ClientResponse::new).map_err(|err| match options.deadline {
+        Some(deadline) if err.is_timeout() => ClientError::DeadlineExceeded(deadline),
+        _ => ClientError::Http(err),
+    })
+}
+
+"#;
+
+/// Replaces `old` in `text`. The text must hold `old` exactly `count` times.
+fn swap(text: &mut String, old: &str, new: &str, count: usize) {
+    debug_assert_eq!(
+        text.matches(old).count(),
+        count,
+        "the emitted text moved: {old}"
+    );
+    *text = text.replace(old, new);
+}
+
+/// Replaces every `old` in `text`. The count depends on the operations, so it is not checked.
+fn swap_any(text: &mut String, old: &str, new: &str) {
+    *text = text.replace(old, new);
+}
+
 /// The client text for a target profile: the text of `emit_with`, with the
-/// transport response type replaced by `ClientResponse` (defined once).
+/// transport response type replaced by `ClientResponse` (defined once), the
+/// send helpers replaced by the async path, and an async client next to the
+/// blocking one. `emit_with` itself does not change, so its output is the same.
 pub fn emit_for_target(
     ops: &[OperationIR],
     tm: &TypeMap,
@@ -834,11 +995,107 @@ pub fn emit_for_target(
     managed: Option<&ManagedAuth>,
 ) -> String {
     const MARK: &str = "/// Sends one request. With a cancel token";
-    let text = emit_with(ops, tm, auth, managed)
+    const RETRY_MARK: &str = "/// Sends with the retry policy of the client.";
+    let mut text = emit_with(ops, tm, auth, managed)
         .replace("req.send()", "req.send().map(ClientResponse::new)")
         .replace("reqwest::blocking::Response", "ClientResponse");
     debug_assert!(text.contains(MARK), "the send helper marker moved");
-    text.replacen(MARK, &format!("{CLIENT_RESPONSE}\n{MARK}"), 1)
+    // The plain constructors (`with_policy`, private CA) are emitted only without a
+    // managed profile; the managed constructors only with one. AUTH_REFRESH is
+    // emitted with a file bearer or a managed profile.
+    let plain = usize::from(managed.is_none());
+    let refresh = usize::from(auth.is_some() || managed.is_some());
+
+    // The async client, built with the same settings as the blocking one.
+    swap(
+        &mut text,
+        "    http: reqwest::blocking::Client,\n",
+        "    http: reqwest::blocking::Client,\n    http_async: reqwest::Client,\n",
+        1,
+    );
+    swap(
+        &mut text,
+        "            .expect(\"generated client reqwest builder\");\n",
+        "            .expect(\"generated client reqwest builder\");\n        let http_async = reqwest::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .build()\n            .expect(\"generated client reqwest builder\");\n",
+        plain,
+    );
+    swap(
+        &mut text,
+        "        let http = reqwest::blocking::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .https_only(true)\n",
+        "        let http_async = reqwest::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .https_only(true)\n            .tls_built_in_root_certs(false)\n            .add_root_certificate(anchor.clone())\n            .build()?;\n        let http = reqwest::blocking::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .https_only(true)\n",
+        usize::from(managed.is_some()),
+    );
+    swap(
+        &mut text,
+        "        let http = reqwest::blocking::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .tls_built_in_root_certs(false)\n",
+        "        let http_async = reqwest::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .tls_built_in_root_certs(false)\n            .add_root_certificate(anchor.clone())\n            .build()?;\n        let http = reqwest::blocking::Client::builder()\n            .pool_max_idle_per_host(policy.max_keepalive_connections)\n            .pool_idle_timeout(policy.keepalive_expiry)\n            .tls_built_in_root_certs(false)\n",
+        plain,
+    );
+    swap(
+        &mut text,
+        "            http,\n",
+        "            http,\n            http_async,\n",
+        1 + plain,
+    );
+
+    // Call sites in the methods, then the helpers take the async client first.
+    swap_any(
+        &mut text,
+        "send_with_refresh(&self.policy, req,",
+        "send_with_refresh(&self.http_async, &self.policy, req,",
+    );
+    swap_any(
+        &mut text,
+        "send_with_retry(&self.policy, req,",
+        "send_with_retry(&self.http_async, &self.policy, req,",
+    );
+    swap_any(
+        &mut text,
+        "send_with_options(req, &options)",
+        "send_with_options(&self.http_async, req, &options)",
+    );
+    swap(
+        &mut text,
+        "fn send_with_retry(policy: &TransportPolicy,",
+        "fn send_with_retry(http: &reqwest::Client, policy: &TransportPolicy,",
+        1,
+    );
+    swap(
+        &mut text,
+        "fn send_with_refresh(\n    policy: &TransportPolicy,",
+        "fn send_with_refresh(\n    http: &reqwest::Client,\n    policy: &TransportPolicy,",
+        refresh,
+    );
+    swap(
+        &mut text,
+        "send_with_retry(policy, req, options, class)",
+        "send_with_retry(http, policy, req, options, class)",
+        refresh,
+    );
+    swap(
+        &mut text,
+        "send_with_options(again.headers(fresh), &attempt)",
+        "send_with_options(http, again.headers(fresh), &attempt)",
+        refresh,
+    );
+    swap(
+        &mut text,
+        "send_with_options(req, &attempt_options)",
+        "send_with_options(http, req, &attempt_options)",
+        1,
+    );
+    swap(
+        &mut text,
+        "send_with_options(req, options)",
+        "send_with_options(http, req, options)",
+        2,
+    );
+
+    // The send helper (with the thread path moved to `send_blocking`) and the response type.
+    let start = text.find(MARK).expect("send helper marker");
+    let end = start + text[start..].find(RETRY_MARK).expect("retry helper marker");
+    text.replace_range(start..end, &format!("{CLIENT_RESPONSE}\n{SEND_ASYNC}"));
+    text
 }
 
 /// The private-CA constructor of the non-Managed client. Its text is unchanged.
