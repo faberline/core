@@ -149,7 +149,7 @@ impl TargetProfile {
                 module_resolution: None,
                 strict: None,
                 transport: Some("reqwest-blocking"),
-                runtime_dependencies: &["reqwest", "serde", "serde_json"],
+                runtime_dependencies: &["reqwest", "serde", "serde_json", "tokio"],
             },
         }
     }
@@ -269,6 +269,18 @@ mod tests {
         let rust = TargetProfile::Rust(RustTarget::Rust2024).requirements();
         assert_eq!(rust.language_standard, "2024");
         assert_eq!(rust.transport, Some("reqwest-blocking"));
+    }
+
+    #[test]
+    fn rust_targets_list_tokio_as_a_runtime_dependency() {
+        for target in [RustTarget::Rust2021, RustTarget::Rust2024] {
+            let requirements = TargetProfile::Rust(target).requirements();
+            assert_eq!(
+                requirements.runtime_dependencies,
+                &["reqwest", "serde", "serde_json", "tokio"],
+                "target {target:?} must list tokio as a runtime dependency"
+            );
+        }
     }
 
     #[test]
