@@ -16,8 +16,8 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use self::error::IoContext;
 use self::paths::{
-    check_not_symlink, private_directory_mode, private_file_mode, require_directory,
-    require_regular_file,
+    check_not_symlink, private_directory_mode, private_file_mode, private_root_mode,
+    require_directory, require_regular_file,
 };
 use crate::{atomic_write, FsyncPolicy};
 
@@ -68,11 +68,13 @@ impl<P: DataRootPolicy> DataRoot<P> {
     ///
     /// The root is set to mode `0700`. When the process does not own the root
     /// and that `chmod` is refused (for example a volume that `fsGroup`
-    /// prepared), `open` continues only when `other` has no access to the root
-    /// and the process can read it. A root that is open to `other` returns the
-    /// `chmod` error as [`DataRootError::Io`]. The lock, manifest and
-    /// sub-directory writes still need write access, and they fail with
-    /// [`DataRootError::Io`] when the process lacks it.
+    /// prepared), `open` continues only when `other` cannot write the root and
+    /// the process can read it, and either `other` has no access to it or the
+    /// group can read, write and search it (mode `2775`). Such a root keeps its
+    /// mode, and `open` writes one `info` log line that says so. A root that
+    /// `other` can write returns the `chmod` error as [`DataRootError::Io`].
+    /// The lock, manifest and sub-directory writes still need write access, and
+    /// they fail with [`DataRootError::Io`] when the process lacks it.
     pub fn open(root: impl AsRef<Path>, policy: P) -> Result<Self, DataRootError> {
         let root = root.as_ref();
         check_not_symlink(root)?;
@@ -84,7 +86,13 @@ impl<P: DataRootPolicy> DataRoot<P> {
             )
         })?;
         require_directory(root)?;
-        private_directory_mode(root)?;
+        if private_root_mode(root)? {
+            tracing::info!(
+                target: "storage_durable::data_root",
+                root = %root.display(),
+                "data root is owned by another user; its mode is not changed and its privacy comes from its 0700 subdirectories and 0600 files"
+            );
+        }
 
         let manifest_path = root.join(policy.manifest_file());
         check_not_symlink(&manifest_path)?;
