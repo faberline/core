@@ -4,7 +4,8 @@
 //! process. Another test in the same process can hit the `info!` callsite of
 //! `DataRoot::open` with no subscriber, and `tracing` can then keep a cached
 //! "never" interest for it. A binary of its own avoids that.
-#[cfg(target_os = "linux")]
+#![cfg(target_os = "linux")]
+
 use std::io::Write;
 use std::os::unix::fs::{chown, PermissionsExt};
 use std::path::Path;
