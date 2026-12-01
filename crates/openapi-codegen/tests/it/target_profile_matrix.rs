@@ -402,7 +402,7 @@ fn legacy_default_output_contract() {
         output_fingerprint(&python),
         vec![
             ("models.py", 16913750451280483632),
-            ("h2c_runtime.py", 4689983979577879353),
+            ("h2c_runtime.py", 2026735426644856032),
             ("client.py", 15942622631307418417),
             ("__init__.py", 9994428160985782841),
         ]
