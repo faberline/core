@@ -783,6 +783,64 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
     out
 }
 
+/// The response type of a client for a target profile. It wraps the transport
+/// response, so generated code names the transport type here only.
+const CLIENT_RESPONSE: &str = r#"/// The response of one request. It is private to the generated client.
+#[derive(Debug)]
+struct ClientResponse {
+    inner: reqwest::blocking::Response,
+}
+
+#[allow(dead_code)]
+impl ClientResponse {
+    fn new(inner: reqwest::blocking::Response) -> Self {
+        Self { inner }
+    }
+
+    fn status(&self) -> reqwest::StatusCode {
+        self.inner.status()
+    }
+
+    fn headers(&self) -> &reqwest::header::HeaderMap {
+        self.inner.headers()
+    }
+
+    fn text(self) -> Result<String, reqwest::Error> {
+        self.inner.text()
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, reqwest::Error> {
+        self.inner.json()
+    }
+
+    fn error_for_status(self) -> Result<Self, reqwest::Error> {
+        self.inner.error_for_status().map(Self::new)
+    }
+}
+
+impl std::io::Read for ClientResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.inner, buf)
+    }
+}
+"#;
+
+/// The client text for a target profile: the text of `emit_with`, with the
+/// transport response type replaced by `ClientResponse` (defined once).
+pub fn emit_for_target(
+    ops: &[OperationIR],
+    tm: &TypeMap,
+    auth: Option<&FileBearerAuth>,
+    managed: Option<&ManagedAuth>,
+) -> String {
+    const MARK: &str = "/// Sends one request. With a cancel token";
+    let text = emit_with(ops, tm, auth, managed)
+        .replace("req.send()", "req.send().map(ClientResponse::new)")
+        .replace("reqwest::blocking::Response", "ClientResponse");
+    debug_assert!(text.contains(MARK), "the send helper marker moved");
+    text.replacen(MARK, &format!("{CLIENT_RESPONSE}\n{MARK}"), 1)
+}
+
 /// The private-CA constructor of the non-Managed client. Its text is unchanged.
 fn push_private_ca_ctor(out: &mut String, file_bearer: bool) {
     out.push_str("\n    /// The same client, verifying the server against a private CA.\n");

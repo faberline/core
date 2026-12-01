@@ -104,7 +104,12 @@ fn generate_impl(
     managed: Option<&ManagedAuth>,
 ) -> Result<GeneratedOutput, SpecParseError> {
     let spec: Spec = serde_json::from_str(spec_json).map_err(SpecParseError::new)?;
-    let tm = build_rust_type_map(&spec);
+    let extra: &[&str] = if target.is_some() {
+        &["ClientResponse"]
+    } else {
+        &[]
+    };
+    let tm = build_rust_type_map_reserving(&spec, extra);
     let ops = operations::build(&spec);
 
     let mut files = Vec::new();
@@ -121,7 +126,11 @@ fn generate_impl(
     if opts.emit_client() {
         files.push(GeneratedFile {
             rel_path: "client.rs".to_string(),
-            contents: client_emit::emit_with(&ops, &tm, auth, managed),
+            contents: if target.is_some() {
+                client_emit::emit_for_target(&ops, &tm, auth, managed)
+            } else {
+                client_emit::emit_with(&ops, &tm, auth, managed)
+            },
         });
     }
     if opts.emit_server() {
@@ -146,13 +155,21 @@ fn generate_impl(
 
 /// Like `build_type_map`, but a component whose PascalCase name is in
 /// `RESERVED_TYPE_NAMES` gets the suffix `Schema` (`ApiError` -> `ApiErrorSchema`).
+#[cfg(test)]
 fn build_rust_type_map(spec: &Spec) -> TypeMap {
+    build_rust_type_map_reserving(spec, &[])
+}
+
+/// Like `build_rust_type_map`, and a component whose PascalCase name is in
+/// `extra` also gets the suffix `Schema`.
+fn build_rust_type_map_reserving(spec: &Spec, extra: &[&str]) -> TypeMap {
+    let reserved = |base: &str| RESERVED_TYPE_NAMES.contains(&base) || extra.contains(&base);
     let mut reg = NameRegistry::new();
     let mut names = std::collections::BTreeMap::new();
     // Pass 1: every component that is not reserved keeps its normal name.
     for key in spec.components.schemas.keys() {
         let base = to_pascal(key);
-        if !RESERVED_TYPE_NAMES.contains(&base.as_str()) {
+        if !reserved(base.as_str()) {
             names.insert(key.clone(), reg.unique(&base));
         }
     }
@@ -160,7 +177,7 @@ fn build_rust_type_map(spec: &Spec) -> TypeMap {
     // pass 1 (a component really named `ApiErrorSchema`) gets `_2` from the registry.
     for key in spec.components.schemas.keys() {
         let base = to_pascal(key);
-        if RESERVED_TYPE_NAMES.contains(&base.as_str()) {
+        if reserved(base.as_str()) {
             names.insert(key.clone(), reg.unique(&format!("{base}Schema")));
         }
     }
@@ -540,5 +557,38 @@ mod tests {
         }
         let out = generate(SPEC, &opts()).unwrap();
         assert!(file(&out, "models.rs").contains("pub struct Pet {"));
+    }
+
+    #[test]
+    fn a_model_named_client_response_gets_the_schema_suffix_for_a_target_only() {
+        let spec = object_components_spec(&["ClientResponse"]);
+        for target in [RustTarget::Rust2021, RustTarget::Rust2024] {
+            let out = generate_for_target(&spec, &opts(), target).unwrap();
+            let models = file(&out, "models.rs");
+            assert!(
+                models.contains("pub struct ClientResponseSchema {"),
+                "{target:?}: models.rs:\n{models}"
+            );
+            assert!(
+                !models.contains("pub struct ClientResponse {"),
+                "{target:?}: models.rs:\n{models}"
+            );
+        }
+        let out = generate(&spec, &opts()).unwrap();
+        assert!(file(&out, "models.rs").contains("pub struct ClientResponse {"));
+    }
+
+    #[test]
+    fn the_target_client_file_has_one_response_definition() {
+        let out = generate_for_target(SPEC, &opts(), RustTarget::Rust2021).unwrap();
+        let client = file(&out, "client.rs");
+        assert!(client.contains("struct ClientResponse {"), "{client}");
+        assert_eq!(
+            client.matches("reqwest::blocking::Response").count(),
+            2,
+            "{client}"
+        );
+        let legacy = generate(SPEC, &opts()).unwrap();
+        assert!(!file(&legacy, "client.rs").contains("ClientResponse"));
     }
 }
