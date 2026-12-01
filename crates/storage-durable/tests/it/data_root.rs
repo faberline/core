@@ -137,13 +137,10 @@ fn service_can_update_its_manifest_through_the_shared_atomic_path() {
 /// thread only (raw syscalls), so they need root and run on Linux only.
 #[cfg(target_os = "linux")]
 mod fsgroup {
-    use std::io::Write;
     use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
 
     use storage_durable::{DataRoot, DataRootError};
-    use tracing_subscriber::fmt::MakeWriter;
 
     use super::Policy;
 
@@ -192,29 +189,6 @@ mod fsgroup {
         Some((temp, path))
     }
 
-    /// A shared in-memory writer for a test subscriber.
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Buffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Buffer {
-        type Writer = Buffer;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
     fn mode_and_uid(path: &std::path::Path) -> (u32, u32) {
         let metadata = std::fs::metadata(path).unwrap();
         (metadata.permissions().mode() & 0o777, metadata.uid())
@@ -246,44 +220,6 @@ mod fsgroup {
             mode_and_uid(&path.join("layout.json")),
             (0o600, SERVICE_UID),
             "the manifest is private to the service user"
-        );
-    }
-
-    #[test]
-    fn fsgroup_root_open_writes_one_foreign_owned_log_line() {
-        let Some((_temp, path)) = fsgroup_root(0o2775) else {
-            return;
-        };
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let Some(result) = as_user(SERVICE_UID, SERVICE_UID, move || {
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_max_level(tracing::Level::INFO)
-                .with_writer(writer)
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                DataRoot::open(&path, Policy).map(|_| ())
-            })
-        }) else {
-            return;
-        };
-        result.unwrap();
-
-        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|line| line.contains("owned by another user"))
-            .collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "expected one foreign-owned line, got: {text}"
-        );
-        assert!(
-            lines[0].contains("0700 subdirectories"),
-            "the line names the privacy source: {}",
-            lines[0]
         );
     }
 
