@@ -131,3 +131,116 @@ fn service_can_update_its_manifest_through_the_shared_atomic_path() {
     let reopened = DataRoot::open(temp.path(), Policy).unwrap();
     assert_eq!(reopened.manifest().role, "restored");
 }
+
+/// The `fsGroup` case: a root that uid 1000 owns, with the group 65532 that
+/// the service process runs as. The tests change the process's ids on one
+/// thread only (raw syscalls), so they need root and run on Linux only.
+#[cfg(target_os = "linux")]
+mod fsgroup {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    use storage_durable::{DataRoot, DataRootError};
+
+    use super::Policy;
+
+    const SERVICE_UID: u32 = 65532;
+
+    /// Run `f` on a new thread that has dropped to `uid` and `gid`. Returns
+    /// None (and prints a skip line) when the test process is not root.
+    fn as_user<T: Send>(uid: u32, gid: u32, f: impl FnOnce() -> T + Send) -> Option<T> {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skip: needs root");
+            return None;
+        }
+        Some(std::thread::scope(|s| {
+            s.spawn(move || unsafe {
+                let zero: libc::c_long = 0;
+                assert_eq!(
+                    libc::syscall(libc::SYS_setgroups, zero, std::ptr::null::<libc::gid_t>()),
+                    0
+                );
+                let gid = gid as libc::c_long;
+                assert_eq!(libc::syscall(libc::SYS_setresgid, gid, gid, gid), 0);
+                let uid = uid as libc::c_long;
+                assert_eq!(libc::syscall(libc::SYS_setresuid, uid, uid, uid), 0);
+                f()
+            })
+            .join()
+            .unwrap()
+        }))
+    }
+
+    /// A data root `data` in a `0755` parent. `data` is owned by uid 1000 and
+    /// group 65532, and has `mode`. The returned tempdir keeps it alive.
+    /// Returns None (and prints a skip line) when the test process is not
+    /// root, before any privileged call.
+    fn fsgroup_root(mode: u32) -> Option<(tempfile::TempDir, PathBuf)> {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skip: needs root");
+            return None;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = temp.path().join("data");
+        std::fs::create_dir(&path).unwrap();
+        chown(&path, Some(1000), Some(SERVICE_UID)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Some((temp, path))
+    }
+
+    fn mode_and_uid(path: &std::path::Path) -> (u32, u32) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.permissions().mode() & 0o777, metadata.uid())
+    }
+
+    #[test]
+    fn fsgroup_root_opens_without_changing_its_mode_and_keeps_contents_private() {
+        let Some((_temp, path)) = fsgroup_root(0o2775) else {
+            return;
+        };
+        let open_path = path.clone();
+        let Some(result) = as_user(SERVICE_UID, SERVICE_UID, move || {
+            DataRoot::open(&open_path, Policy).map(|_| ())
+        }) else {
+            return;
+        };
+        result.unwrap();
+
+        let root_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(root_mode, 0o2775, "the fsGroup root keeps its mode");
+        for relative in ["wal", "wal/logs", "segments", "segments/logs", "tmp"] {
+            assert_eq!(
+                mode_and_uid(&path.join(relative)),
+                (0o700, SERVICE_UID),
+                "{relative} is private to the service user"
+            );
+        }
+        assert_eq!(
+            mode_and_uid(&path.join("layout.json")),
+            (0o600, SERVICE_UID),
+            "the manifest is private to the service user"
+        );
+    }
+
+    #[test]
+    fn other_writable_foreign_root_is_still_refused_by_open() {
+        let Some((_temp, path)) = fsgroup_root(0o2777) else {
+            return;
+        };
+        let open_path = path.clone();
+        let Some(error) = as_user(SERVICE_UID, SERVICE_UID, move || {
+            DataRoot::open(&open_path, Policy).err()
+        }) else {
+            return;
+        };
+        match error {
+            Some(DataRootError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected an io error, got {other:?}"),
+        }
+        let root_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(root_mode, 0o2777, "a refused root is not changed");
+    }
+}
