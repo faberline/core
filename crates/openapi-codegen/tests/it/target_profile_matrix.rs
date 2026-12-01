@@ -281,7 +281,7 @@ fn verify_rust(target: RustTarget, edition: &str) {
     );
     let requirements = output.requirements.expect("Rust target requirements");
     assert_eq!(requirements.language_standard, edition);
-    assert_eq!(requirements.transport, Some("reqwest-blocking"));
+    assert_eq!(requirements.transport, Some("reqwest-tokio-block-on"));
     let models = file(&output, "models.rs");
     match target {
         RustTarget::Rust2021 => assert!(models.contains("pub gen: String,")),

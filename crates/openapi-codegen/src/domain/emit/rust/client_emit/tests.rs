@@ -544,7 +544,7 @@ fn the_target_client_names_the_transport_response_once() {
             2,
             "{name}: {out}"
         );
-        assert!(out.contains("struct ClientResponse {"), "{name}: {out}");
+        assert!(out.contains("enum ClientResponse {"), "{name}: {out}");
         assert!(
             out.contains("impl std::io::Read for ClientResponse {"),
             "{name}: {out}"
@@ -554,7 +554,7 @@ fn the_target_client_names_the_transport_response_once() {
             "{name}: {out}"
         );
         assert!(
-            out.contains("let send = move || req.send().map(ClientResponse::new);"),
+            out.contains("result.map(ClientResponse::new)"),
             "{name}: {out}"
         );
         assert!(!out.contains("req.send()?"), "{name}: {out}");
@@ -586,4 +586,36 @@ fn the_target_client_has_the_same_methods_as_the_legacy_client() {
         assert!(target.contains(needle), "target: {target}");
         assert!(legacy.contains(needle), "legacy: {legacy}");
     }
+}
+
+#[test]
+fn send_with_options_uses_the_async_client_and_a_timeout() {
+    let out = render_for_target(GET_TASK_SPEC);
+    assert!(
+        out.contains("fn send_with_options(http: &reqwest::Client,"),
+        "{out}"
+    );
+    assert!(out.contains("tokio::time::timeout"), "{out}");
+    let body = &out[out
+        .find("fn send_with_options(")
+        .expect("send_with_options")..];
+    let body = &body[..body.find("fn send_blocking(").expect("send_blocking")];
+    assert!(!body.contains("std::thread::spawn"), "{body}");
+}
+
+#[test]
+fn streamed_body_keeps_the_thread_path() {
+    let out = render_for_target(GET_TASK_SPEC);
+    let at = out.find("fn send_blocking(").expect("send_blocking");
+    assert!(out[at..].contains("std::thread::spawn"), "{out}");
+}
+
+#[test]
+fn client_response_has_blocking_and_async_forms() {
+    let out = render_for_target(GET_TASK_SPEC);
+    assert!(
+        out.contains("Blocking(reqwest::blocking::Response)"),
+        "{out}"
+    );
+    assert!(out.contains("Async {"), "{out}");
 }
