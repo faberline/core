@@ -176,14 +176,20 @@ mod fsgroup {
 
     /// A data root `data` in a `0755` parent. `data` is owned by uid 1000 and
     /// group 65532, and has `mode`. The returned tempdir keeps it alive.
-    fn fsgroup_root(mode: u32) -> (tempfile::TempDir, PathBuf) {
+    /// Returns None (and prints a skip line) when the test process is not
+    /// root, before any privileged call.
+    fn fsgroup_root(mode: u32) -> Option<(tempfile::TempDir, PathBuf)> {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skip: needs root");
+            return None;
+        }
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = temp.path().join("data");
         std::fs::create_dir(&path).unwrap();
         chown(&path, Some(1000), Some(SERVICE_UID)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        (temp, path)
+        Some((temp, path))
     }
 
     /// A shared in-memory writer for a test subscriber.
@@ -216,7 +222,9 @@ mod fsgroup {
 
     #[test]
     fn fsgroup_root_opens_without_changing_its_mode_and_keeps_contents_private() {
-        let (_temp, path) = fsgroup_root(0o2775);
+        let Some((_temp, path)) = fsgroup_root(0o2775) else {
+            return;
+        };
         let open_path = path.clone();
         let Some(result) = as_user(SERVICE_UID, SERVICE_UID, move || {
             DataRoot::open(&open_path, Policy).map(|_| ())
@@ -243,7 +251,9 @@ mod fsgroup {
 
     #[test]
     fn fsgroup_root_open_writes_one_foreign_owned_log_line() {
-        let (_temp, path) = fsgroup_root(0o2775);
+        let Some((_temp, path)) = fsgroup_root(0o2775) else {
+            return;
+        };
         let buffer = Buffer::default();
         let writer = buffer.clone();
         let Some(result) = as_user(SERVICE_UID, SERVICE_UID, move || {
@@ -279,7 +289,9 @@ mod fsgroup {
 
     #[test]
     fn other_writable_foreign_root_is_still_refused_by_open() {
-        let (_temp, path) = fsgroup_root(0o2777);
+        let Some((_temp, path)) = fsgroup_root(0o2777) else {
+            return;
+        };
         let open_path = path.clone();
         let Some(error) = as_user(SERVICE_UID, SERVICE_UID, move || {
             DataRoot::open(&open_path, Policy).err()
