@@ -308,6 +308,7 @@ edition = "{edition}"
 reqwest = {{ version = "0.12", features = ["blocking", "json"] }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
+tokio = {{ version = "1", features = ["rt", "time"] }}
 "#
         ),
     )

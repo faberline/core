@@ -258,6 +258,7 @@ edition = "2021"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust manifest");
@@ -489,6 +490,7 @@ edition = "2021"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust retry-after manifest");
@@ -1029,6 +1031,7 @@ edition = "2021"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust manifest");
