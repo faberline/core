@@ -220,7 +220,7 @@ fn send_with_refresh(
     class: RetryClass,
     token_source: bool,
     refresh: &dyn Fn() -> ClientResult<reqwest::header::HeaderMap>,
-) -> ClientResult<reqwest::blocking::Response> {
+) -> ClientResult<ClientResponse> {
     let clock: Arc<dyn RetryClock> = match policy.retry.as_ref() {
         Some(retry) => retry.clock.clone(),
         None => Arc::new(SystemRetryClock),
@@ -692,16 +692,37 @@ pub fn emit_with(
     out.push_str("}\n");
     out.push_str(&error_enums);
     out.push_str(r#"
+/// The response of one call. The generated code owns this type, so the transport
+/// under it can change without a change of the generated methods.
+#[derive(Debug)]
+struct ClientResponse {
+    inner: reqwest::blocking::Response,
+}
+
+#[allow(dead_code)]
+impl ClientResponse {
+    fn new(inner: reqwest::blocking::Response) -> Self { Self { inner } }
+    fn status(&self) -> reqwest::StatusCode { self.inner.status() }
+    fn headers(&self) -> &reqwest::header::HeaderMap { self.inner.headers() }
+    fn text(self) -> Result<String, reqwest::Error> { self.inner.text() }
+    fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, reqwest::Error> { self.inner.json() }
+    fn error_for_status(self) -> Result<Self, reqwest::Error> { self.inner.error_for_status().map(Self::new) }
+}
+
+impl std::io::Read for ClientResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { std::io::Read::read(&mut self.inner, buf) }
+}
+
 /// Sends one request. With a cancel token the blocking send runs on a helper
 /// thread and this thread polls the token; a cancelled request ends when its own
 /// timeout ends, and nothing is re-sent.
 #[allow(dead_code)]
-fn send_with_options(req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> ClientResult<reqwest::blocking::Response> {
+fn send_with_options(req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> ClientResult<ClientResponse> {
     if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(ClientError::Cancelled);
     }
     let req = match options.deadline { Some(deadline) => req.timeout(deadline), None => req };
-    let send = move || req.send();
+    let send = move || req.send().map(ClientResponse::new);
     let result = match options.cancel.clone() {
         None => send(),
         Some(cancel) => {
@@ -728,7 +749,7 @@ fn send_with_options(req: reqwest::blocking::RequestBuilder, options: &CallOptio
 /// idempotency-key call that carries the key, is sent again; a deadline, a
 /// cancel and every other error are not. A body that cannot be cloned is sent once.
 #[allow(dead_code)]
-fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuilder, options: &CallOptions, class: RetryClass) -> ClientResult<reqwest::blocking::Response> {
+fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuilder, options: &CallOptions, class: RetryClass) -> ClientResult<ClientResponse> {
     let Some(retry) = policy.retry.as_ref() else { return send_with_options(req, options); };
     let allowed = match class {
         RetryClass::SafeRead => true,
@@ -866,7 +887,7 @@ where
 
 /// Records of an NDJSON response, read one line at a time. Dropping it cancels the request.
 pub struct NdjsonRecords<T> {
-    reader: std::io::BufReader<reqwest::blocking::Response>,
+    reader: std::io::BufReader<ClientResponse>,
     line: usize,
     done: bool,
     _slot: SlotGuard,
@@ -874,7 +895,7 @@ pub struct NdjsonRecords<T> {
 }
 
 impl<T> NdjsonRecords<T> {
-    fn new(resp: reqwest::blocking::Response, slot: SlotGuard) -> Self {
+    fn new(resp: ClientResponse, slot: SlotGuard) -> Self {
         Self {
             reader: std::io::BufReader::new(resp),
             line: 0,

@@ -208,6 +208,41 @@ fn json_only_client_has_no_ndjson_output() {
     assert!(!out.contains("NdjsonBodyReader"), "{out}");
 }
 
+#[test]
+fn the_client_owns_its_response_type() {
+    let ndjson = render_spec(&format!(
+        r##"{{"paths":{{"/items":{{"get":{{"operationId":"listItems",
+  "responses":{{"200":{{"description":"ok","content":{{"application/x-ndjson":{{"schema":{{"$ref":"#/components/schemas/Item"}}}}}}}}}}}}}}}},{NDJSON_ITEM}}}"##
+    ));
+    let outputs = [
+        render_spec(GET_TASK_SPEC),
+        render_spec(
+            r##"{"paths":{"/thing":{"get":{"operationId":"getThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok"}}}}}}"##,
+        ),
+        ndjson.clone(),
+    ];
+    for out in &outputs {
+        assert_eq!(
+            out.matches("reqwest::blocking::Response").count(),
+            2,
+            "only the definition of ClientResponse may name the transport type: {out}"
+        );
+        assert!(out.contains("struct ClientResponse {"), "{out}");
+        assert!(
+            out.contains("fn send_with_options(req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> ClientResult<ClientResponse> {"),
+            "{out}"
+        );
+        assert!(
+            out.contains("fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuilder, options: &CallOptions, class: RetryClass) -> ClientResult<ClientResponse> {"),
+            "{out}"
+        );
+    }
+    assert!(
+        ndjson.contains("reader: std::io::BufReader<ClientResponse>,"),
+        "{ndjson}"
+    );
+}
+
 fn managed_out() -> String {
     let s: Spec = serde_json::from_str(
         r##"{"paths":{"/ping":{"get":{"operationId":"ping","responses":{"204":{"description":"ok"}}}}}}"##,

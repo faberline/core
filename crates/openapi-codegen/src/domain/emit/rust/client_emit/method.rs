@@ -374,7 +374,7 @@ pub(super) fn emit_method(
             None => "send_with_options(req, &options)".to_string(),
         }
     } else {
-        "req.send()".to_string()
+        "req.send().map(ClientResponse::new)".to_string()
     };
     match &error_enum {
         None => m.push_str(&format!(
