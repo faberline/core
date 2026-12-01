@@ -29,6 +29,7 @@ _FLAG_END_HEADERS = 0x4
 _FLAG_PADDED = 0x8
 _FLAG_PRIORITY = 0x20
 _ERROR_REFUSED_STREAM = 7
+_ERROR_CANCEL = 8
 _MAX_INBOUND_FRAME = 16384
 _MAX_HEADER_BLOCK = 65536
 _MAX_HEADER_TABLE_SIZE = 4096
@@ -957,6 +958,14 @@ class H2CConnection:
             self._streams.pop(stream_id, None)
             self._last_used = time.monotonic()
 
+    def cancel_stream(self, stream: "H2CStream") -> None:
+        # Tell the server to stop an open stream. A closed or broken
+        # connection must not raise from the close path.
+        try:
+            self._send_frame(_FRAME_RST_STREAM, 0, stream.stream_id, _ERROR_CANCEL.to_bytes(4, "big"))
+        except H2CError:
+            pass
+
     def _send_frame(self, frame_type: int, flags: int, stream_id: int, payload: bytes) -> None:
         frame = _frame_bytes(frame_type, flags, stream_id, payload)
         with self._send_lock:
@@ -1200,12 +1209,18 @@ class H2CStream:
             return
         self._closed = True
         try:
-            self._connection.remove_stream(self._stream_id)
+            # A stream that waits for its response is still open for the
+            # server: send RST_STREAM (CANCEL) once. A finished response sends nothing.
+            if not self._response_ended and self._error is None:
+                self._connection.cancel_stream(self)
         finally:
-            if self._on_close is not None:
-                release = self._on_close
-                self._on_close = None
-                release()
+            try:
+                self._connection.remove_stream(self._stream_id)
+            finally:
+                if self._on_close is not None:
+                    release = self._on_close
+                    self._on_close = None
+                    release()
 
     def send_json(self, value: Any, *, end_stream: bool = False) -> None:
         self.send_data(
@@ -1747,6 +1762,14 @@ class AsyncH2CConnection:
             self._streams.pop(stream_id, None)
             self._last_used = time.monotonic()
 
+    async def cancel_stream(self, stream: "AsyncH2CStream") -> None:
+        # Tell the server to stop an open stream. A closed or broken
+        # connection must not raise from the close path.
+        try:
+            await self._send_frame(_FRAME_RST_STREAM, 0, stream.stream_id, _ERROR_CANCEL.to_bytes(4, "big"))
+        except (H2CError, asyncio.TimeoutError):
+            pass
+
     async def _send_frame(self, frame_type: int, flags: int, stream_id: int, payload: bytes) -> None:
         frame = _frame_bytes(frame_type, flags, stream_id, payload)
         async with self._send_lock:
@@ -1987,12 +2010,18 @@ class AsyncH2CStream:
             return
         self._closed = True
         try:
-            await self._connection.remove_stream(self._stream_id)
+            # A stream that waits for its response is still open for the
+            # server: send RST_STREAM (CANCEL) once. A finished response sends nothing.
+            if not self._response_ended and self._error is None:
+                await self._connection.cancel_stream(self)
         finally:
-            if self._on_close is not None:
-                release = self._on_close
-                self._on_close = None
-                release()
+            try:
+                await self._connection.remove_stream(self._stream_id)
+            finally:
+                if self._on_close is not None:
+                    release = self._on_close
+                    self._on_close = None
+                    release()
 
     async def close(self) -> None:
         await self.aclose()
