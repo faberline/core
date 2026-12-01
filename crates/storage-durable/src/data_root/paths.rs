@@ -14,8 +14,10 @@ pub fn reject_symlink(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Set `path` to mode `0700` on unix. When the process does not own `path`, the
-/// `chmod` fails; the call then succeeds only if `other` has no access to `path`
-/// and the process can read it. Elsewhere this does nothing.
+/// `chmod` fails; the call then succeeds only if `other` cannot write `path`
+/// and the process can read it, and either `other` has no access or the group
+/// can read, write and search it (the `fsGroup` case, mode `2775`). The mode of
+/// such a root is not changed. Elsewhere this does nothing.
 pub fn set_private_directory_mode(path: &Path) -> anyhow::Result<()> {
     private_directory_mode(path).map_err(DataRootError::into_anyhow)
 }
@@ -60,28 +62,42 @@ pub(super) fn require_regular_file(path: &Path) -> Result<(), DataRootError> {
 
 #[cfg(unix)]
 pub(super) fn private_directory_mode(path: &Path) -> Result<(), DataRootError> {
+    private_root_mode(path).map(|_| ())
+}
+
+/// Like [`private_directory_mode`]. It returns `true` when `path` is a root
+/// that the process does not own and that was left with its mode (the
+/// `fsGroup` case). It returns `false` when the mode was set.
+#[cfg(unix)]
+pub(super) fn private_root_mode(path: &Path) -> Result<bool, DataRootError> {
     use std::os::unix::fs::PermissionsExt;
     private_directory_mode_with(path, |path| {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
     })
 }
 
+#[cfg(not(unix))]
+pub(super) fn private_root_mode(_path: &Path) -> Result<bool, DataRootError> {
+    Ok(false)
+}
+
 /// Run `set_mode` on `path`. When it is refused with `PermissionDenied` (the
 /// process does not own `path`, as with an `fsGroup` volume), the call still
-/// succeeds if [`foreign_owned_root_is_usable`] accepts `path`. Any other
-/// error is returned as it is.
+/// succeeds if [`foreign_owned_root_is_usable`] accepts `path`; the mode is then
+/// left as it is and the result is `Ok(true)`. Any other error is returned as it
+/// is.
 #[cfg(unix)]
 fn private_directory_mode_with(
     path: &Path,
     set_mode: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), DataRootError> {
+) -> Result<bool, DataRootError> {
     match set_mode(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(error)
             if error.kind() == io::ErrorKind::PermissionDenied
                 && foreign_owned_root_is_usable(path) =>
         {
-            Ok(())
+            Ok(true)
         }
         Err(error) => {
             Err(error).io_context(|| format!("set private directory mode on {}", path.display()))
@@ -89,18 +105,35 @@ fn private_directory_mode_with(
     }
 }
 
-/// True when `other` has no access to `path` and the process can read and
-/// search it. The mode is never changed here.
+/// True when the process can use `path` and `other` cannot write it. Either
+/// `other` has no access and the process can read and search `path`, or the
+/// process does not own `path` and its group can read, write and search it
+/// (the `fsGroup` case, mode `2775`). The mode is never changed here.
 #[cfg(unix)]
 fn foreign_owned_root_is_usable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
-    if metadata.permissions().mode() & 0o007 != 0 {
-        return false;
+    let mode = metadata.permissions().mode();
+    if mode & 0o007 == 0 {
+        return fs::read_dir(path).is_ok();
     }
-    fs::read_dir(path).is_ok()
+    mode & 0o002 == 0
+        && mode & 0o070 == 0o070
+        && metadata.uid() != unsafe { libc::geteuid() }
+        && process_can_rwx(path)
+}
+
+/// True when the process can read, write and search `path`. `access(2)`
+/// checks with the real ids of the process.
+#[cfg(unix)]
+fn process_can_rwx(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) == 0 }
 }
 
 #[cfg(not(unix))]

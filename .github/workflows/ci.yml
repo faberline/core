@@ -141,6 +141,25 @@ jobs:
       - name: Test the workspace
         if: ${{ needs.test-select.outputs.test-workspace == 'true' }}
         run: cargo test --workspace --locked --exclude service-k8s --exclude openapi-codegen --exclude service-backup -- --include-ignored
+      - name: Test the fsGroup data root as root
+        if: ${{ !cancelled() && needs.test-select.outputs.test-workspace == 'true' }}
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target-root
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fsgroup-root.log"
+          : > "$out"
+          root_env=(env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR")
+          sudo "${root_env[@]}" cargo test -p storage-durable --locked --test it data_root::fsgroup -- --nocapture 2>&1 | tee -a "$out"
+          sudo "${root_env[@]}" cargo test -p storage-durable --locked --test fsgroup_log -- --nocapture 2>&1 | tee -a "$out"
+          sudo "${root_env[@]}" cargo test -p storage-durable --locked --lib data_root::paths -- --nocapture 2>&1 | tee -a "$out"
+          if grep -q 'skip: needs root' "$out"; then
+            echo "a root-only test skipped; the runner did not give root" >&2
+            exit 1
+          fi
+          grep -q 'fsgroup_root_opens_without_changing_its_mode_and_keeps_contents_private ... ok' "$out"
+          grep -q 'fsgroup_root_open_writes_one_foreign_owned_log_line ... ok' "$out"
+          grep -q 'foreign_group_writable_root_is_accepted_and_keeps_its_mode ... ok' "$out"
       - name: Test service-backup
         if: ${{ !cancelled() && needs.test-select.outputs.test-service-backup == 'true' }}
         run: cargo test --locked -p service-backup --features http-client -- --include-ignored

@@ -37,7 +37,11 @@ lumen, sift and tape use it directly.
   with its context) and wraps a policy's own failure as `Other`. Its text is
   the text the `anyhow` API printed. The path helpers `reject_symlink`,
   `set_private_directory_mode` and `set_private_file_mode` still return
-  `anyhow::Result`.
+  `anyhow::Result`. A root that the process does not own (a Kubernetes volume
+  that `fsGroup` prepared, mode 2775) is usable when `other` cannot write it and
+  the process can read, search and write it through its group; `open` does not
+  change its mode and writes one `info` log line. Everything `open` creates
+  inside stays `0700` (directories) and `0600` (files).
 - **Capacity** — `CapacityGuard` tracks used and reserved bytes against a
   maximum and a free-space floor. `CapacityLevel` is `Normal`, `Warning`,
   capacity backpressure (`Backpressure`) or `Critical`, set by

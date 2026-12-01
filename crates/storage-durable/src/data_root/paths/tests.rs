@@ -81,3 +81,88 @@ fn other_errors_are_not_swallowed() {
         Err(DataRootError::Io { .. })
     ));
 }
+
+/// Make `path` a directory of uid 1000 and gid 65532, as `fsGroup` does.
+/// The test process must be root for this.
+fn chown_foreign(path: &Path) {
+    std::os::unix::fs::chown(path, Some(1000), Some(65532)).unwrap();
+}
+
+#[test]
+fn private_directory_mode_with_returns_false_when_the_mode_is_set() {
+    let dir = tempdir().unwrap();
+    with_mode(dir.path(), 0o755);
+    let fallback = private_directory_mode_with(dir.path(), |p| {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+    });
+    assert!(!fallback.unwrap());
+    assert_eq!(mode_of(dir.path()), 0o700);
+}
+
+#[test]
+fn foreign_group_writable_root_is_accepted_and_keeps_its_mode() {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skip: needs root");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    chown_foreign(path);
+    with_mode(path, 0o2775);
+    assert!(private_directory_mode_with(path, eperm).unwrap());
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+        0o2775
+    );
+}
+
+#[test]
+fn foreign_other_writable_root_is_refused() {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skip: needs root");
+        return;
+    }
+    for mode in [0o2777, 0o2772] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        chown_foreign(path);
+        with_mode(path, mode);
+        match private_directory_mode_with(path, eperm) {
+            Err(DataRootError::Io { source, .. }) => {
+                assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("mode {mode:o}: expected an io error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn foreign_root_without_group_write_and_with_other_read_is_refused() {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skip: needs root");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    chown_foreign(path);
+    with_mode(path, 0o2755);
+    match private_directory_mode_with(path, eperm) {
+        Err(DataRootError::Io { source, .. }) => {
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected an io error, got {other:?}"),
+    }
+}
+
+#[test]
+fn owned_root_with_group_rule_mode_is_still_refused_on_eperm() {
+    // The process owns this root, so the group rule does not apply to it.
+    let dir = tempdir().unwrap();
+    with_mode(dir.path(), 0o2775);
+    match private_directory_mode_with(dir.path(), eperm) {
+        Err(DataRootError::Io { source, .. }) => {
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected an io error, got {other:?}"),
+    }
+}
