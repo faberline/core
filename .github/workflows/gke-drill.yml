@@ -11,10 +11,10 @@ jobs:
       id-token: write
       contents: read
       packages: read
-    uses: faberline/aw/.github/workflows/gke-test.yml@4418dec403edb539db4385418c78e2ed607b5843
+    uses: faberline/aw/.github/workflows/gke-test.yml@05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
     with:
       image: registry.k8s.io/pause:3.10
-      aw-ref: 4418dec403edb539db4385418c78e2ed607b5843
+      aw-ref: 05b83b1f7fe58ee57fb4390f71c3900aa12fdbff
       ttl-minutes: 45
       queue-minutes: 30
       test-command: bash ci/run-gke-drill.sh

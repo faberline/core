@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 
 runner="ci/run-gke-drill.sh"
 workflow=".github/workflows/gke-drill.yml"
-aw_ref="4418dec403edb539db4385418c78e2ed607b5843"
+aw_ref="05b83b1f7fe58ee57fb4390f71c3900aa12fdbff"
 
 fail() {
   echo "FAIL: $1" >&2
