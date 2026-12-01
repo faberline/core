@@ -526,3 +526,64 @@ fn managed_out_for(json: &str) -> String {
             .unwrap();
     emit_with(&operations::build(&s), &tm, None, Some(&managed))
 }
+
+fn render_for_target(json: &str) -> String {
+    let s: Spec = serde_json::from_str(json).unwrap();
+    let tm = build_type_map(&s);
+    emit_for_target(&operations::build(&s), &tm, None, None)
+}
+
+#[test]
+fn the_target_client_names_the_transport_response_once() {
+    let ndjson = r##"{"paths":{"/logs":{"post":{"operationId":"uploadLogs","requestBody":{"required":true,"content":{"application/x-ndjson":{"schema":{"type":"object"}}}},"responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"type":"string"}}}}}}}}}"##;
+    let ping = r##"{"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"ok"}}}}}}"##;
+    for (name, json) in [("typed", GET_TASK_SPEC), ("ndjson", ndjson), ("ping", ping)] {
+        let out = render_for_target(json);
+        assert_eq!(
+            out.matches("reqwest::blocking::Response").count(),
+            2,
+            "{name}: {out}"
+        );
+        assert!(out.contains("struct ClientResponse {"), "{name}: {out}");
+        assert!(
+            out.contains("impl std::io::Read for ClientResponse {"),
+            "{name}: {out}"
+        );
+        assert!(
+            out.contains("-> ClientResult<ClientResponse> {"),
+            "{name}: {out}"
+        );
+        assert!(
+            out.contains("let send = move || req.send().map(ClientResponse::new);"),
+            "{name}: {out}"
+        );
+        assert!(!out.contains("req.send()?"), "{name}: {out}");
+        if name == "ndjson" {
+            assert!(out.contains("BufReader<ClientResponse>"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn the_legacy_client_keeps_the_transport_response() {
+    let ndjson = r##"{"paths":{"/logs":{"post":{"operationId":"uploadLogs","requestBody":{"required":true,"content":{"application/x-ndjson":{"schema":{"type":"object"}}}},"responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"type":"string"}}}}}}}}}"##;
+    let ping = r##"{"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"ok"}}}}}}"##;
+    for json in [GET_TASK_SPEC, ndjson, ping] {
+        let out = render_spec(json);
+        assert!(!out.contains("ClientResponse"), "{out}");
+        assert!(out.contains("reqwest::blocking::Response"), "{out}");
+    }
+}
+
+#[test]
+fn the_target_client_has_the_same_methods_as_the_legacy_client() {
+    let target = render_for_target(GET_TASK_SPEC);
+    let legacy = render_spec(GET_TASK_SPEC);
+    for needle in [
+        "pub enum GetTaskError {",
+        "-> ApiResult<Task, GetTaskError> {",
+    ] {
+        assert!(target.contains(needle), "target: {target}");
+        assert!(legacy.contains(needle), "legacy: {legacy}");
+    }
+}
