@@ -124,6 +124,7 @@ pub(super) fn emit_method(
     reg: &mut NameRegistry,
     file_bearer_auth: bool,
     managed: bool,
+    target: bool,
 ) -> MethodOut {
     let name = reg.unique(&fn_name(ir));
     let variants = error_variants(ir, tm);
@@ -184,13 +185,20 @@ pub(super) fn emit_method(
     };
     // Every non-NDJSON method gets a `<name>_with` twin that takes `CallOptions`.
     // The old `<name>` keeps its signature and delegates with the default options.
-    let twin = !is_ndjson(ir);
+    // An NDJSON upload gets a `_with` twin in the target profile only: the
+    // legacy output keeps its signature.
+    let twin = !is_ndjson(ir) || (target && ndjson_body.is_some());
     let with_name = if twin {
         reg.unique(&format!("{name}_with"))
     } else {
         name.clone()
     };
-    let retry_class = retry_class_name(ir.retry_class);
+    // An NDJSON operation gets no retry loop and no `_RETRY_CLASS` constant.
+    let retry_class = if is_ndjson(ir) {
+        None
+    } else {
+        retry_class_name(ir.retry_class)
+    };
     let refresh_401 = twin && (file_bearer_auth || managed) && retry_class.is_some();
     let mut m = String::new();
     if let (true, Some(class)) = (twin, retry_class) {
@@ -208,7 +216,7 @@ pub(super) fn emit_method(
                 .chain(header_anns.iter())
                 .map(|(n, _, _)| n.clone()),
         );
-        if body_ty.is_some() {
+        if body_ty.is_some() || ndjson_body.is_some() {
             call_args.push("body".to_string());
         }
         let plain = if sig.is_empty() {
@@ -348,7 +356,10 @@ pub(super) fn emit_method(
     if body_ty.is_some() {
         m.push_str("        req = req.json(&body);\n");
     }
-    if ndjson_body.is_some() {
+    if target && ndjson_body.is_some() {
+        // The body goes to `send_ndjson`, which streams it on the async client.
+        m.push_str("        req = req.header(\"Content-Type\", \"application/x-ndjson\");\n");
+    } else if ndjson_body.is_some() {
         m.push_str("        req = req.header(\"Content-Type\", \"application/x-ndjson\").body(reqwest::blocking::Body::new(NdjsonBodyReader::new(body)));\n");
     }
     if ndjson_resp {
@@ -364,7 +375,9 @@ pub(super) fn emit_method(
     } else {
         m.push_str(&format!("        let {slot} = self.acquire_slot()?;\n"));
     }
-    let send = if twin {
+    let send = if twin && target && ndjson_body.is_some() {
+        "send_ndjson(&self.http_async, req, NdjsonBodyReader::new(body), &options)".to_string()
+    } else if twin {
         match retry_class {
             Some(class) if refresh_401 && managed => format!("send_with_refresh(&self.policy, req, &options, RetryClass::{class}, token_source, &|| {{ let mut h = reqwest::header::HeaderMap::new(); attach_managed(&self.base_url, &self.ca_path, &mut h)?; Ok(h) }})"),
             Some(class) if refresh_401 => format!("send_with_refresh(&self.policy, req, &options, RetryClass::{class}, token_source, &|| {{ let mut h = reqwest::header::HeaderMap::new(); attach_file_bearer(&self.base_url, &mut h)?; Ok(h) }})"),

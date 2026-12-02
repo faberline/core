@@ -1,7 +1,7 @@
 use super::literal::rust_literal;
 use super::method::{emit_method, has_declared_errors, is_ndjson};
 use crate::domain::ir::names::NameRegistry;
-use crate::domain::ir::operations::OperationIR;
+use crate::domain::ir::operations::{MediaKind, OperationIR};
 use crate::domain::ir::typemap::TypeMap;
 use crate::domain::{FileBearerAuth, ManagedAuth};
 
@@ -268,6 +268,16 @@ pub fn emit_with(
     tm: &TypeMap,
     auth: Option<&FileBearerAuth>,
     managed: Option<&ManagedAuth>,
+) -> String {
+    emit_inner(ops, tm, auth, managed, false)
+}
+
+fn emit_inner(
+    ops: &[OperationIR],
+    tm: &TypeMap,
+    auth: Option<&FileBearerAuth>,
+    managed: Option<&ManagedAuth>,
+    target: bool,
 ) -> String {
     debug_assert!(auth.is_none() || managed.is_none());
     let headers_support = auth.is_some() || managed.is_some();
@@ -682,7 +692,7 @@ pub fn emit_with(
     let mut error_enums = String::new();
     for ir in ops {
         out.push('\n');
-        let method = emit_method(ir, tm, &mut reg, auth.is_some(), managed.is_some());
+        let method = emit_method(ir, tm, &mut reg, auth.is_some(), managed.is_some(), target);
         out.push_str(&method.method);
         if !method.error_type.is_empty() {
             error_enums.push('\n');
@@ -886,6 +896,7 @@ impl std::io::Read for ClientResponse {
 const SEND_ASYNC: &str = r#"/// Sends one request with a cancel token and a deadline on the async client.
 /// A cancel or a deadline drops the request future, so the connection closes.
 /// A request whose body is a stream keeps the thread path (`send_blocking`).
+/// An NDJSON upload in the target profile goes to `send_ndjson` instead.
 #[allow(dead_code)]
 fn send_with_options(http: &reqwest::Client, req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> ClientResult<ClientResponse> {
     if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -905,6 +916,14 @@ fn send_with_options(http: &reqwest::Client, req: reqwest::blocking::RequestBuil
         builder = builder.timeout(deadline);
     }
     let async_request = builder.build()?;
+    execute_async(http, async_request, options)
+}
+
+/// Runs one built request on a current-thread runtime. A cancel or a deadline
+/// drops the request future, so the connection closes. The runtime lives as
+/// long as the response, because the connection tasks run on it.
+#[allow(dead_code)]
+fn execute_async(http: &reqwest::Client, async_request: reqwest::Request, options: &CallOptions) -> ClientResult<ClientResponse> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -938,6 +957,7 @@ fn send_with_options(http: &reqwest::Client, req: reqwest::blocking::RequestBuil
     result.map(|resp| ClientResponse::from_async(rt, resp))
 }
 
+
 /// The thread path, for a request whose body is a stream with no bytes in
 /// memory. The blocking send runs on a helper thread and this thread polls the
 /// cancel token; a cancelled request ends when its own timeout ends.
@@ -969,6 +989,109 @@ fn send_blocking(client: reqwest::blocking::Client, mut request: reqwest::blocki
 
 "#;
 
+const SEND_NDJSON: &str = r#"/// The state that the reader thread and the request body stream share.
+struct NdjsonPipe {
+    queue: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+    waker: Option<std::task::Waker>,
+    done: bool,
+    closed: bool,
+}
+
+type NdjsonShared = Arc<(Mutex<NdjsonPipe>, Condvar)>;
+
+/// The stream end of the pipe. Dropping it (a cancel or a deadline drops the
+/// request future) tells the reader thread to stop.
+struct NdjsonPipeEnd(NdjsonShared);
+
+impl Drop for NdjsonPipeEnd {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        cv.notify_all();
+    }
+}
+
+/// Sends one request whose body is read from `reader`, as a stream on the async
+/// client. A helper thread reads `reader` in chunks into a queue of at most 4
+/// chunks. A cancel or a deadline drops the request future, so the connection
+/// closes and the helper thread ends at its next step. The request is sent once.
+#[allow(dead_code)]
+fn send_ndjson<R: std::io::Read + Send + 'static>(http: &reqwest::Client, req: reqwest::blocking::RequestBuilder, reader: R, options: &CallOptions) -> ClientResult<ClientResponse> {
+    if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(ClientError::Cancelled);
+    }
+    let (blocking, request) = req.build_split();
+    let request = request?;
+    drop(blocking);
+    let shared: NdjsonShared = Arc::new((
+        Mutex::new(NdjsonPipe { queue: std::collections::VecDeque::new(), waker: None, done: false, closed: false }),
+        Condvar::new(),
+    ));
+    let feeder = Arc::clone(&shared);
+    let end = NdjsonPipeEnd(shared);
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        let (lock, cv) = &*end.0;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match state.queue.pop_front() {
+            Some(item) => {
+                cv.notify_all();
+                std::task::Poll::Ready(Some(item))
+            }
+            None if state.done => std::task::Poll::Ready(None),
+            None => {
+                state.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    });
+    let mut builder = http.request(request.method().clone(), request.url().clone()).headers(request.headers().clone());
+    builder = builder.body(reqwest::Body::wrap_stream(stream));
+    if let Some(deadline) = options.deadline {
+        builder = builder.timeout(deadline);
+    }
+    let async_request = builder.build()?;
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            let mut chunk = vec![0u8; 8192];
+            let step = reader.read(&mut chunk);
+            let (lock, cv) = &*feeder;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.queue.len() >= 4 && !state.closed {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.closed {
+                return;
+            }
+            let last = match step {
+                Ok(0) => {
+                    state.done = true;
+                    true
+                }
+                Ok(n) => {
+                    chunk.truncate(n);
+                    state.queue.push_back(Ok(chunk));
+                    false
+                }
+                Err(err) => {
+                    state.queue.push_back(Err(err));
+                    state.done = true;
+                    true
+                }
+            };
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+            if last {
+                return;
+            }
+        }
+    });
+    execute_async(http, async_request, options)
+}
+
+"#;
+
 /// Replaces `old` in `text`. The text must hold `old` exactly `count` times.
 fn swap(text: &mut String, old: &str, new: &str, count: usize) {
     debug_assert_eq!(
@@ -996,7 +1119,7 @@ pub fn emit_for_target(
 ) -> String {
     const MARK: &str = "/// Sends one request. With a cancel token";
     const RETRY_MARK: &str = "/// Sends with the retry policy of the client.";
-    let mut text = emit_with(ops, tm, auth, managed)
+    let mut text = emit_inner(ops, tm, auth, managed, true)
         .replace("req.send()", "req.send().map(ClientResponse::new)")
         .replace("reqwest::blocking::Response", "ClientResponse");
     debug_assert!(text.contains(MARK), "the send helper marker moved");
@@ -1094,7 +1217,16 @@ pub fn emit_for_target(
     // The send helper (with the thread path moved to `send_blocking`) and the response type.
     let start = text.find(MARK).expect("send helper marker");
     let end = start + text[start..].find(RETRY_MARK).expect("retry helper marker");
-    text.replace_range(start..end, &format!("{CLIENT_RESPONSE}\n{SEND_ASYNC}"));
+    let ndjson_upload = ops.iter().any(|op| {
+        op.body
+            .as_ref()
+            .is_some_and(|b| b.media_kind == MediaKind::Ndjson)
+    });
+    let send_ndjson = if ndjson_upload { SEND_NDJSON } else { "" };
+    text.replace_range(
+        start..end,
+        &format!("{CLIENT_RESPONSE}\n{SEND_ASYNC}{send_ndjson}"),
+    );
     text
 }
 
