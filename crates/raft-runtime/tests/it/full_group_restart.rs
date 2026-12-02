@@ -107,6 +107,61 @@ async fn wait_applied_equal(sms: &[Arc<TestSm>]) -> Vec<Index> {
     }
 }
 
+/// One line for each voter, from `RaftHost::status`. Used only when the new
+/// term's first proposal fails, so that the failure names the node states.
+async fn voter_status_report(hosts: &[Arc<RaftHost>], what: &str) -> String {
+    let mut lines = vec![format!("{what}: voter states")];
+    for (i, host) in hosts.iter().enumerate() {
+        let status = host.status().await;
+        lines.push(format!("node {i}: {status:?}"));
+    }
+    lines.join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voter_status_report_names_every_voter() {
+    let mut listeners = Vec::new();
+    let mut all: Vec<(NodeId, String)> = Vec::new();
+    for id in VOTERS {
+        let (listener, url) = bind().await;
+        all.push((NodeId::new(id), url));
+        listeners.push(listener);
+    }
+    let dirs: Vec<TempDir> = VOTERS.iter().map(|_| TempDir::new().unwrap()).collect();
+
+    let mut voters = Vec::new();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let id = NodeId::new(VOTERS[i]);
+        voters.push(start_voter(id, dirs[i].path(), listener, &all).await);
+    }
+    let hosts: Vec<Arc<RaftHost>> = voters.iter().map(|(h, _, _)| h.clone()).collect();
+    let _leader = await_leader_among(&hosts).await;
+
+    let report = voter_status_report(&hosts, "probe").await;
+    assert!(
+        report.starts_with("probe: voter states"),
+        "report must start with the label: {report}"
+    );
+    for i in 0..3 {
+        assert!(
+            report.contains(&format!("node {i}: ")),
+            "report must name node {i}: {report}"
+        );
+    }
+    assert!(report.contains("applied_index"), "{report}");
+    assert!(report.contains("is_leader"), "{report}");
+    let leaders = report
+        .lines()
+        .filter(|line| line.contains("is_leader: true"))
+        .count();
+    assert_eq!(leaders, 1, "exactly one voter must lead: {report}");
+
+    for (host, _sm, serve) in voters {
+        host.shutdown().await.expect("clean shutdown");
+        serve.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_voter_full_group_restart_keeps_history_and_commits_in_the_new_term() {
     let mut listeners = Vec::new();
@@ -164,8 +219,14 @@ async fn three_voter_full_group_restart_keeps_history_and_commits_in_the_new_ter
     )
     .await
     {
-        Err(_) => panic!("first entry of the new term did not commit: timed out after 8s"),
-        Ok(Err(e)) => panic!("first entry of the new term did not commit: {e}"),
+        Err(_) => {
+            let report = voter_status_report(&new_hosts, "new term proposal").await;
+            panic!("first entry of the new term did not commit: timed out after 8s\n{report}")
+        }
+        Ok(Err(e)) => {
+            let report = voter_status_report(&new_hosts, "new term proposal").await;
+            panic!("first entry of the new term did not commit: {e}\n{report}")
+        }
         Ok(Ok(idx)) => idx,
     };
     wait_applied_at_least(&new_sms, new_last, "new term").await;
