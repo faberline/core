@@ -140,7 +140,7 @@ edition = "2021"
 
 [dependencies]
 reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "=0.3.32", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time"] }
