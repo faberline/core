@@ -149,7 +149,7 @@ impl TargetProfile {
                 module_resolution: None,
                 strict: None,
                 transport: Some("reqwest-tokio-block-on"),
-                runtime_dependencies: &["reqwest", "serde", "serde_json", "tokio"],
+                runtime_dependencies: &["futures-util", "reqwest", "serde", "serde_json", "tokio"],
             },
         }
     }
@@ -277,7 +277,7 @@ mod tests {
             let requirements = TargetProfile::Rust(target).requirements();
             assert_eq!(
                 requirements.runtime_dependencies,
-                &["reqwest", "serde", "serde_json", "tokio"],
+                &["futures-util", "reqwest", "serde", "serde_json", "tokio"],
                 "target {target:?} must list tokio as a runtime dependency"
             );
         }

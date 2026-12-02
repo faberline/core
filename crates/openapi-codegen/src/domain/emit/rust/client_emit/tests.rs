@@ -619,3 +619,57 @@ fn client_response_has_blocking_and_async_forms() {
     );
     assert!(out.contains("Async {"), "{out}");
 }
+
+const NDJSON_UPLOAD_SPEC: &str = r##"{"paths":{"/items":{"post":{"operationId":"uploadItems","requestBody":{"required":true,"content":{"application/x-ndjson":{"schema":{"type":"object"}}}},"responses":{"204":{"description":"stored"}}}}},"components":{"schemas":{}}}"##;
+
+#[test]
+fn the_target_ndjson_upload_has_a_twin_and_streams_the_body() {
+    let out = render_for_target(NDJSON_UPLOAD_SPEC);
+    for needle in [
+        "pub fn upload_items(&self, body: impl Iterator",
+        "pub fn upload_items_with(&self, body: impl Iterator",
+        "options: CallOptions",
+        "self.upload_items_with(body, CallOptions::default())",
+        "send_ndjson(&self.http_async, req, NdjsonBodyReader::new(body), &options)",
+        "fn send_ndjson<R: std::io::Read + Send + 'static>(",
+        "fn execute_async(",
+        "reqwest::Body::wrap_stream",
+        "futures_util::stream::poll_fn",
+    ] {
+        assert!(out.contains(needle), "missing {needle}: {out}");
+    }
+    assert!(
+        !out.contains("reqwest::blocking::Body::new(NdjsonBodyReader"),
+        "{out}"
+    );
+    assert!(!out.contains("UPLOAD_ITEMS_RETRY_CLASS"), "{out}");
+}
+
+#[test]
+fn the_target_client_without_an_ndjson_upload_has_no_stream_helper() {
+    let response_only = r##"{"paths":{"/items":{"get":{"operationId":"listItems","responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"type":"object"}}}}}}}},"components":{"schemas":{}}}"##;
+    for json in [GET_TASK_SPEC, response_only] {
+        let out = render_for_target(json);
+        assert!(!out.contains("wrap_stream"), "{out}");
+        assert!(!out.contains("futures_util"), "{out}");
+        assert!(!out.contains("fn send_ndjson"), "{out}");
+        assert!(out.contains("fn execute_async("), "{out}");
+    }
+}
+
+#[test]
+fn the_legacy_ndjson_upload_keeps_the_blocking_body() {
+    let out = render_spec(NDJSON_UPLOAD_SPEC);
+    assert!(
+        out.contains(".body(reqwest::blocking::Body::new(NdjsonBodyReader::new(body)));"),
+        "{out}"
+    );
+    for absent in [
+        "send_ndjson",
+        "wrap_stream",
+        "upload_items_with",
+        "execute_async",
+    ] {
+        assert!(!out.contains(absent), "legacy has {absent}: {out}");
+    }
+}
