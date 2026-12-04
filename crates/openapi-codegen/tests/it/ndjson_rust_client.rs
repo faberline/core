@@ -147,6 +147,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust manifest");
+    crate::workspace_lock::pin_generated_dependency_lock(&root);
     fs::write(
         source.join("main.rs"),
         r#"use generated_ndjson::client::Client;
