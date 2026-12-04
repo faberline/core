@@ -85,6 +85,9 @@ pub(crate) struct Shared {
     /// Exact committed terms retained only for live leader-side proposal waiters.
     /// Historical terms below the snapshot boundary are no longer in the log.
     pub(crate) proposal_committed_terms: StdMutex<BTreeMap<(Index, u64), Option<raft_core::Term>>>,
+    /// Proposals that wait for the next group commit (#738). Pushed before the
+    /// node lock is requested; drained by `Shared::drain_proposal_queue`.
+    pub(crate) proposal_queue: StdMutex<Vec<propose::QueuedProposal>>,
     /// The peer address book and the calls that are not raft messages.
     pub(crate) peer_client: Arc<dyn PeerClient<NodeId>>,
     /// Raft message delivery to peers; the same adapter as `peer_client`.
