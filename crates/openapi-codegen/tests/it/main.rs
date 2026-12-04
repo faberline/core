@@ -21,3 +21,4 @@ mod status_ndjson;
 mod target_profile_matrix;
 mod ts_deadline_cancel;
 mod ts_retry;
+mod workspace_lock;
