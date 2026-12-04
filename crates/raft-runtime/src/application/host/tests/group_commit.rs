@@ -146,6 +146,10 @@ async fn slow_leader() -> (Arc<RaftHost>, Arc<SlowStore>, tempfile::TempDir) {
     (host, slow, dir)
 }
 
+/// `ordered_apply.rs` saves once for each applied entry. Group commit batches
+/// only the proposal saves, so the applier saves stay one per entry (#738).
+const APPLIER_SAVES: u64 = 64;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_proposals_share_few_saves() {
     let (host, slow, _dir) = slow_leader().await;
@@ -164,8 +168,8 @@ async fn concurrent_proposals_share_few_saves() {
     assert_eq!(indices, (base + 1..=base + 64).collect::<Vec<u64>>());
     let saves = slow.saves.load(Ordering::SeqCst) - before;
     assert!(
-        saves <= 16,
-        "64 concurrent proposals made {saves} saves; group commit must share them"
+        saves <= APPLIER_SAVES + 16,
+        "64 concurrent proposals made {saves} saves; the proposal path must add at most 16 on top of the {APPLIER_SAVES} applier saves"
     );
 }
 
