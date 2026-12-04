@@ -262,6 +262,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust manifest");
+    crate::workspace_lock::pin_generated_dependency_lock(&root);
     fs::write(source.join("main.rs"), CONSUMER).expect("write generated Rust consumer");
     let build = Command::new("cargo")
         .arg("build")
@@ -494,6 +495,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust retry-after manifest");
+    crate::workspace_lock::pin_generated_dependency_lock(&root);
     fs::write(source.join("main.rs"), RETRY_AFTER_CONSUMER)
         .expect("write generated Rust retry-after consumer");
     let build = Command::new("cargo")
@@ -1035,6 +1037,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 "#,
     )
     .expect("write generated Rust manifest");
+    crate::workspace_lock::pin_generated_dependency_lock(&root);
     fs::write(source.join("main.rs"), REFRESH_CONSUMER).expect("write generated Rust consumer");
     let build = Command::new("cargo")
         .arg("build")
