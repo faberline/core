@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use tokio::sync::oneshot;
 
 mod admission;
+mod group_commit;
 mod peer_lane;
 mod read_index_peer;
 mod routes;
