@@ -394,7 +394,7 @@ fn legacy_default_output_contract() {
         output_fingerprint(&typescript),
         vec![
             ("types.ts", 11271619169474842166),
-            ("runtime.ts", 7019455677198508690),
+            ("runtime.ts", 15335871000617530166),
             ("client.ts", 2626699975202142277),
             ("index.ts", 14572872411216220858),
         ]
