@@ -113,17 +113,18 @@ separate outcome. Package publication remains a non-goal.
   safety metadata, response status, headers such as `Retry-After`, and an
   optional idempotency key into the hook. It can provide bounded exponential
   backoff and jitter primitives. It does not decide which service operation is
-  safe, choose retry statuses, mint an idempotency key, or own authentication
-  policy.
+  safe, choose retry statuses, or own authentication
+  policy. It creates a default idempotency key for each call of an
+  idempotency-key operation and keeps a key that the caller supplies.
 - Completion evidence: TypeScript, Python, and Rust fixtures prove deadline and
   cancellation propagation, `Retry-After`, bounded backoff and jitter, no retry
   without an app decision, safe read retry, keyed and unkeyed write decisions,
   provider failure before transport, redacted errors, and identical attempt
   counts across languages. Shipped in the three clients: Retry-After, a bounded
   exponential backoff, jitter, deadline and cancel stop, and an injectable clock,
-  with tests on a fake clock (STATUS row bounded-retry-policy). A 401 gets one re-send with a fresh token for a client with a token source (STATUS row one-401-retry-fresh-token). Still open: the
+  with tests on a fake clock (STATUS row bounded-retry-policy). A 401 gets one re-send with a fresh token for a client with a token source (STATUS row one-401-retry-fresh-token). Each call of an idempotency-key operation gets a default Idempotency-Key that stays the same on every attempt and on the 401 re-send, and a key from the caller wins (STATUS row operation-aware-retry-hooks). Still open: the
   common response-metadata hook, identical attempt counts across languages in one
-  shared fixture, and keyed and unkeyed write decisions by the app.
+  shared fixture, and the app still decides which keyed write is retried.
 - Tracking: [#3808](https://github.com/faberline/axiom/issues/3808) (`lumen@0.4.46`).
 
 ### Strict cross-language generation gates

@@ -135,8 +135,9 @@ with a token source (the file-bearer extension or the Managed profile) sends a
 request one more time after a 401, with a fresh token, for a safe-read operation
 or an idempotency-key operation that carries a non-empty key; this needs no retry
 policy, and a second 401 is returned. The
-generator does not decide that a service write is safe to retry and mints no
-idempotency key. See [current support](STATUS.md) and the
+generator does not decide that a service write is safe to retry. It creates a
+default Idempotency-Key for each call of an idempotency-key operation: one key
+for all attempts of the call, and a key that the caller sets wins. See [current support](STATUS.md) and the
 [operation-aware retry outcome](ROADMAP.md#operation-aware-retry-hooks).
 
 ## Understand current output boundaries
