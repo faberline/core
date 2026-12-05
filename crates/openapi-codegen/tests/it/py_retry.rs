@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -201,10 +201,12 @@ for mode in MODES:
     expect_status(mode, new_client(mode, s, retry=FAST), "plain_thing", 503)
     assert s.calls == 1, (mode, s.calls)
 
-    # (e) idempotency-key without a key is sent once
+    # (e) idempotency-key without a caller key gets a default key and is retried
     s = new_script(mode, 503)
     expect_status(mode, new_client(mode, s, retry=FAST), "write_thing", 503)
-    assert s.calls == 1, (mode, s.calls)
+    assert s.calls == 3, (mode, s.calls)
+    keys = {h["Idempotency-Key"] for h in s.headers}
+    assert len(keys) == 1 and len(next(iter(keys))) == 36, (mode, s.headers)
 
     # (e2) idempotency-key with a key retries and sends the key each time
     s = new_script(mode, 503, 200)
@@ -626,11 +628,12 @@ class Script:
     """One outcome per call: an int is a status, an exception is raised. The last outcome repeats."""
     def __init__(self, *plan, on_401=None):
         self.plan = list(plan); self.on_401 = on_401
-        self.calls = 0; self.auths = []; self.timeouts = []
+        self.calls = 0; self.auths = []; self.timeouts = []; self.headers = []
     def _next(self, headers, timeout):
         outcome = self.plan[min(self.calls, len(self.plan) - 1)]
         self.calls += 1
         self.auths.append(headers.get("Authorization")); self.timeouts.append(timeout)
+        self.headers.append(dict(headers))
         if isinstance(outcome, BaseException): raise outcome
         if outcome == 401 and self.on_401: self.on_401()
         return Resp(outcome)
@@ -697,11 +700,12 @@ for kind in ("sync", "async"):
     exc = expect(StatusError, lambda: call(kind, new_client(kind, s, retry=POLICY), "read_thing"))
     assert exc.response.status_code == 401 and s.calls == 2, (kind, s.calls)
 
-    # 3a. a write without an Idempotency-Key is sent once
+    # 3a. a write with no caller key gets a default key and is sent again with the fresh token
     set_token("old")
-    s = mk(kind, 401)
-    exc = expect(StatusError, lambda: call(kind, new_client(kind, s), "write_thing"))
-    assert exc.response.status_code == 401 and s.calls == 1, (kind, s.calls)
+    s = mk(kind, 401, 200, on_401=lambda: set_token("new"))
+    assert call(kind, new_client(kind, s), "write_thing") == OK, kind
+    assert s.calls == 2 and s.auths == ["Bearer old", "Bearer new"], (kind, s.auths)
+    assert s.headers[0]["Idempotency-Key"] == s.headers[1]["Idempotency-Key"], (kind, s.headers)
 
     # 3b. a keyed write is sent again with the fresh token
     set_token("old")
@@ -894,4 +898,220 @@ fn generated_python_client_refresh_on_401() {
     for root in [&fb_root, &managed_root, &plain_root, &script_root] {
         fs::remove_dir_all(root).expect("remove refresh Python temp directory");
     }
+}
+
+/// Python helpers of the default `Idempotency-Key` contract. The loops below
+/// run after this prelude.
+const KEY_PRELUDE: &str = r##"import asyncio, pathlib, signal, sys, types
+signal.alarm(30)
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from generated_api import AsyncClient, Client
+from generated_api.client import RetryPolicy
+
+class StatusError(Exception):
+    def __init__(self, status):
+        super().__init__("HTTP %d" % status)
+        self.response = types.SimpleNamespace(status_code=status)
+
+class Resp:
+    def __init__(self, status):
+        self.status = status
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise StatusError(self.status)
+    def json(self):
+        return {"ok": True}
+
+class Script:
+    """Plays one status per call. The last status repeats. It records the headers of each request."""
+    def __init__(self, *plan):
+        self.plan = list(plan)
+        self.calls = 0
+        self.headers = []
+    def _next(self, headers):
+        outcome = self.plan[min(self.calls, len(self.plan) - 1)]
+        self.calls += 1
+        self.headers.append(dict(headers))
+        return Resp(outcome)
+    def request(self, method, url, *, params, headers, json=None, data=None, content=None, timeout=None):
+        return self._next(headers)
+
+class AsyncScript(Script):
+    async def request(self, method, url, *, params, headers, json=None, data=None, content=None, timeout=None):
+        return self._next(headers)
+
+FAST = RetryPolicy(max_attempts=3, delay=lambda attempt: 0)
+MODES = ("sync", "async")
+OK = {"ok": True}
+
+def new_script(mode, *plan):
+    return Script(*plan) if mode == "sync" else AsyncScript(*plan)
+
+def new_client(mode, script, **kw):
+    if mode == "sync":
+        return Client("http://x.example.internal", client=script, **kw)
+    return AsyncClient("http://x.example.internal", client=script, **kw)
+
+def call(mode, client, name, **kw):
+    method = getattr(client, name)
+    if mode == "sync":
+        return method(**kw)
+    return asyncio.run(method(**kw))
+
+def expect(exc_type, fn):
+    try:
+        fn()
+    except exc_type as exc:
+        return exc
+    raise AssertionError("expected %s" % exc_type.__name__)
+
+def assert_stable(headers):
+    """Every request of one call carries the same UUID key."""
+    keys = [h["Idempotency-Key"] for h in headers]
+    if not (isinstance(keys[0], str) and len(keys[0]) == 36):
+        raise AssertionError("not a UUID: %r" % (keys[0],))
+    if any(k != keys[0] for k in keys):
+        raise AssertionError("key changes between attempts: %r" % (keys,))
+
+"##;
+
+/// The stable-key check alone (a and b). The negative control runs this one.
+const KEY_STABLE_LOOP: &str = r##"for mode in MODES:
+    # a/b: one key for the call, made before the first attempt, the same key on each retry
+    s = new_script(mode, 503, 503, 200)
+    assert call(mode, new_client(mode, s, retry=FAST), "write_thing") == OK, mode
+    assert s.calls == 3, (mode, s.calls)
+    assert_stable(s.headers)
+
+print("ok")
+"##;
+
+/// The full contract for the default idempotency key, sync and async.
+const KEY_FULL_LOOP: &str = r##"for mode in MODES:
+    # a/b: one key for the call, made before the first attempt, the same key on each retry
+    s = new_script(mode, 503, 503, 200)
+    client = new_client(mode, s, retry=FAST)
+    assert call(mode, client, "write_thing") == OK, mode
+    assert s.calls == 3, (mode, s.calls)
+    assert_stable(s.headers)
+
+    # c: a new call on the same client gets a new key
+    assert call(mode, client, "write_thing") == OK, mode
+    assert s.calls == 4, (mode, s.calls)
+    assert s.headers[3]["Idempotency-Key"] != s.headers[0]["Idempotency-Key"], (mode, s.headers)
+
+    # d: a caller key wins, in any case, and no second key is added
+    s = new_script(mode, 503, 200)
+    client = new_client(mode, s, retry=FAST, default_headers={"idempotency-key": "k1"})
+    assert call(mode, client, "write_thing") == OK, mode
+    assert [h.get("idempotency-key") for h in s.headers] == ["k1", "k1"], (mode, s.headers)
+    for h in s.headers:
+        assert "Idempotency-Key" not in h, (mode, h)
+    s = new_script(mode, 503, 200)
+    client = new_client(mode, s, retry=FAST, default_headers={"Idempotency-Key": "k1"})
+    assert call(mode, client, "write_thing") == OK, mode
+    assert [h.get("Idempotency-Key") for h in s.headers] == ["k1", "k1"], (mode, s.headers)
+
+    # e: an operation without the class idempotency-key gets no default key
+    for name in ("read_thing", "mutate_thing", "plain_thing"):
+        s = new_script(mode, 200)
+        assert call(mode, new_client(mode, s), name) == OK, (mode, name)
+        for h in s.headers:
+            assert not any(str(k).casefold() == "idempotency-key" for k in h), (mode, name, h)
+
+    # f: the key is in no error text
+    s = new_script(mode, 503, 503, 503)
+    exc = expect(StatusError, lambda: call(mode, new_client(mode, s, retry=FAST), "write_thing"))
+    assert s.calls == 3, (mode, s.calls)
+    key = s.headers[0]["Idempotency-Key"]
+    assert key not in str(exc) and key not in repr(exc), (mode, key)
+
+print("ok")
+"##;
+
+/// Builds a full check script: the shared prelude, then one loop.
+fn key_script(loop_text: &str) -> String {
+    format!("{KEY_PRELUDE}{loop_text}")
+}
+
+/// Writes the script and runs it the way the other contracts do. Returns the
+/// output of the run when it fails.
+fn key_contract(root: &Path, script_text: &str) -> Result<(), String> {
+    let script_path = root.join("idempotency_key.py");
+    fs::write(&script_path, script_text).expect("write idempotency-key Python contract");
+    let run = Command::new("uv")
+        .arg("run")
+        .arg("--quiet")
+        .arg("--no-project")
+        .arg("--python")
+        .arg("3.13")
+        .arg("--with")
+        .arg("pydantic==2.12.5")
+        .arg("python")
+        .arg(&script_path)
+        .arg(root)
+        .env("UV_CACHE_DIR", root.join("uv-cache"))
+        .env("PYTHONPYCACHEPREFIX", root.join("pycache"))
+        .output()
+        .expect("spawn uv for the idempotency-key Python contract");
+    if run.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    ))
+}
+
+fn generate_py_client_into(root: &Path) {
+    let target_opts = opts().with_target(TargetProfile::Python(PythonTarget::Py311));
+    let output = generate(SPEC, &target_opts).expect("generate Python client");
+    output
+        .write_to_dir(&root.join("generated_api"))
+        .expect("write generated output");
+}
+
+#[test]
+fn generated_python_client_default_idempotency_key() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipping: uv is not installed");
+        return;
+    }
+
+    let root = temp_dir("idempotency-key");
+    generate_py_client_into(&root);
+    key_contract(&root, &key_script(KEY_FULL_LOOP)).expect("default idempotency key contract");
+    fs::remove_dir_all(root).expect("remove idempotency-key Python temp directory");
+}
+
+#[test]
+fn generated_python_client_fresh_key_per_attempt_fails_the_stable_key_check() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("skipping: uv is not installed");
+        return;
+    }
+
+    let root = temp_dir("idempotency-key-negative");
+    generate_py_client_into(&root);
+
+    // The mutation: each retry attempt replaces the key with a new one.
+    let client_path = root.join("generated_api").join("client.py");
+    let before = fs::read_to_string(&client_path).expect("read generated client");
+    let after = before.replace(
+        "            _attempt += 1\n",
+        "            _attempt += 1\n            _headers = _with_idempotency_key({k: v for k, v in _headers.items() if str(k).casefold() != \"idempotency-key\"})\n",
+    );
+    assert_ne!(
+        before, after,
+        "the mutation must change the generated client"
+    );
+    fs::write(&client_path, after).expect("write mutated client");
+
+    let err = key_contract(&root, &key_script(KEY_STABLE_LOOP))
+        .expect_err("a fresh key on each attempt must fail the stable key check");
+    assert!(err.contains("AssertionError"), "{err}");
+    fs::remove_dir_all(root).expect("remove idempotency-key negative temp directory");
 }
