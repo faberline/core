@@ -105,3 +105,41 @@ fn retry_hooks_row_states_the_scope_and_limits() {
     }
     assert!(!row.contains("GKE"), "row claims GKE evidence: {row}");
 }
+
+#[test]
+fn retry_hooks_row_names_the_default_key_tests() {
+    let status = read("STATUS.md");
+    let row = line_containing(&status, "`operation-aware-retry-hooks`");
+    for needle in [
+        "ts_retry::fetch_backend_default_idempotency_key",
+        "ts_retry::axios_backend_default_idempotency_key",
+        "py_retry::generated_python_client_default_idempotency_key",
+        "rust_retry::generated_rust_client_default_idempotency_key",
+        "ts_retry::fetch_backend_fresh_key_per_attempt_fails_the_stable_key_check",
+        "ts_retry::axios_backend_fresh_key_per_attempt_fails_the_stable_key_check",
+        "py_retry::generated_python_client_fresh_key_per_attempt_fails_the_stable_key_check",
+        "rust_retry::generated_rust_client_fresh_key_per_attempt_fails_the_stable_key_check",
+    ] {
+        assert!(row.contains(needle), "row misses {needle}: {row}");
+    }
+}
+
+/// Joins the words of a text, so that a phrase split across lines still matches.
+fn squashed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn idempotency_key_text_no_longer_says_mints_no_key() {
+    for name in ["README.md", "STATUS.md", "ROADMAP.md"] {
+        let text = squashed(&read(name));
+        for old in ["mints no idempotency key", "mint an idempotency key"] {
+            assert!(!text.contains(old), "{name} still says `{old}`");
+        }
+    }
+    let roadmap = squashed(&read("ROADMAP.md"));
+    assert!(
+        roadmap.contains("default idempotency key"),
+        "ROADMAP does not name the default idempotency key"
+    );
+}
