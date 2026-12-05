@@ -627,11 +627,12 @@ const hang = setTimeout(() => {
 hang.unref();
 
 // `plan[n]` is the status of call n; the last status repeats.
-const state = { plan: [401], calls: [], hangFirst: false, beforeAnswer: null };
+const state = { plan: [401], calls: [], keys: [], hangFirst: false, beforeAnswer: null };
 
 async function answer(headers, signal) {
   const n = state.calls.length;
   state.calls.push(headers.Authorization ?? null);
+  state.keys.push(headers["Idempotency-Key"] ?? null);
   if (state.beforeAnswer) await state.beforeAnswer(n);
   if (state.hangFirst && n === 0) {
     await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
@@ -658,6 +659,7 @@ const statusOf = (error) => error?.status ?? error?.response?.status;
 function reset(plan, options = {}) {
   state.plan = plan;
   state.calls = [];
+  state.keys = [];
   state.hangFirst = false;
   state.beforeAnswer = null;
   Object.assign(state, options);
@@ -708,6 +710,10 @@ async function refreshCases() {
   const noKey = await outcome(request(fresh({ retry: retryPolicy() }), writeArgs));
   check("3a", noKey.error === undefined, String(noKey.error));
   check("3a", JSON.stringify(state.calls) === '["Bearer old","Bearer new"]', JSON.stringify(state.calls));
+  // Rule b: the 401 re-send carries the same Idempotency-Key as the first send.
+  const uuid = /^[0-9a-f-]{36}$/;
+  check("3a", state.keys.length === 2 && typeof state.keys[0] === "string" && uuid.test(state.keys[0]), JSON.stringify(state.keys));
+  check("3a", state.keys[1] === state.keys[0], JSON.stringify(state.keys));
   for (const args of [
     { method: "DELETE", path: "/mutate", retryClass: "non-retryable" },
     { method: "GET", path: "/plain" },
@@ -1003,9 +1009,19 @@ const fakeFetch = async (_url, init) => {
   const status = await answer(init.headers);
   return { ok: status < 400, status, headers: new Headers(), async json() { return { ok: true }; } };
 };
+// The failure has the shape of a real AxiosError: the request config (with the
+// headers) sits on the error, and toJSON puts the config into JSON.stringify.
 const fakeAxios = async (cfg) => {
   const status = await answer(cfg.headers);
-  if (status >= 400) throw Object.assign(new Error(`HTTP ${status}`), { response: { status } });
+  if (status >= 400) {
+    throw Object.assign(new Error(`HTTP ${status}`), {
+      response: { status },
+      config: cfg,
+      toJSON() {
+        return { message: this.message, config: this.config };
+      },
+    });
+  }
   return { data: { ok: true } };
 };
 const transport = transportKind === "fetch" ? { fetch: fakeFetch } : { axios: { request: fakeAxios } };
