@@ -324,6 +324,13 @@ function scrubAxiosFailure(error: unknown): unknown {
     failure.config = { ...failure.config, headers: {} };
     delete failure.request;
   }
+  const response = failure?.response;
+  if (typeof response === "object" && response !== null) {
+    if (typeof response.config === "object" && response.config !== null) {
+      response.config = { ...response.config, headers: {} };
+    }
+    delete response.request;
+  }
   return error;
 }
 

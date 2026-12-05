@@ -981,6 +981,7 @@ fn axios_backend_refresh_on_401_managed() {
 /// The idempotency-key contract (rules a to f): the generated client adds one
 /// default `Idempotency-Key` for each call of an `idempotency-key` operation.
 const KEY_CONTRACT: &str = r##"import { request } from "./generated/runtime.ts";
+import { inspect } from "node:util";
 
 const transportKind = "__TRANSPORT__";
 const baseUrl = "http://127.0.0.1:9";
@@ -1015,8 +1016,14 @@ const fakeAxios = async (cfg) => {
   const status = await answer(cfg.headers);
   if (status >= 400) {
     throw Object.assign(new Error(`HTTP ${status}`), {
-      response: { status },
+      response: {
+        status,
+        headers: {},
+        config: cfg,
+        request: { _header: JSON.stringify(cfg.headers) },
+      },
       config: cfg,
+      request: { _header: JSON.stringify(cfg.headers) },
       toJSON() {
         return { message: this.message, config: this.config };
       },
@@ -1116,7 +1123,12 @@ async function keyCases() {
   check("f", failed.error !== undefined, "the call did not fail");
   const key = state.seen[0]["Idempotency-Key"];
   check("f", typeof key === "string" && key.length > 0, JSON.stringify(state.seen));
-  for (const text of [String(failed.error), JSON.stringify(failed.error), failed.error?.message ?? ""]) {
+  for (const text of [
+    String(failed.error),
+    JSON.stringify(failed.error),
+    failed.error?.message ?? "",
+    inspect(failed.error, { depth: null }),
+  ]) {
     check("f", !text.includes(key), `the key is in an error text: ${text}`);
   }
 }
