@@ -61,6 +61,18 @@ const configFor = (baseUrl: string): any => ({ baseUrl, __EXTRA__ });
 
 const slowClient = createClient(configFor(slow));
 const fastClient = createClient(configFor(fast));
+await fastClient.ping();
+
+// Waits until the slow server has counted `expected` requests. It polls the
+// count endpoint, which is not counted itself.
+const waitForServerCount = async (expected: number, label: string): Promise<void> => {
+  for (let waited = 0; waited < 5000; waited += 10) {
+    const r = await fetch(`${slow}/__count`);
+    if (Number(await r.text()) >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`${label} the slow server saw fewer than ${expected} requests`);
+};
 
 // (a) a deadline on a server that never answers rejects with DeadlineExceededError.
 let a: unknown;
@@ -72,13 +84,17 @@ try {
 if (!(a instanceof DeadlineExceededError)) {
   throw new Error(`(a) expected DeadlineExceededError, got ${String(a)}`);
 }
+await waitForServerCount(1, "(a)");
 
-// (b) a caller abort after 50 ms rejects with CancelledError.
+// (b) a caller abort, sent after the slow server has seen the request, rejects
+// with CancelledError.
 const controller = new AbortController();
-setTimeout(() => controller.abort(), DEADLINE_MS);
+const pendingB = slowClient.ping({ signal: controller.signal });
+await waitForServerCount(2, "(b)");
+controller.abort();
 let b: unknown;
 try {
-  await slowClient.ping({ signal: controller.signal });
+  await pendingB;
 } catch (error) {
   b = error;
 }
@@ -125,9 +141,9 @@ fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
-/// Reads one request head, byte by byte, up to the blank line. False when the
+/// Reads one request head, byte by byte, up to the blank line. None when the
 /// client closes first.
-fn read_request_head(stream: &mut TcpStream) -> bool {
+fn read_request_head_bytes(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut seen = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -135,16 +151,22 @@ fn read_request_head(stream: &mut TcpStream) -> bool {
             Ok(1) => {
                 seen.push(byte[0]);
                 if seen.ends_with(b"\r\n\r\n") {
-                    return true;
+                    return Some(seen);
                 }
             }
-            _ => return false,
+            _ => return None,
         }
     }
 }
 
+/// True when the client sends a request head and it ends with the blank line.
+fn read_request_head(stream: &mut TcpStream) -> bool {
+    read_request_head_bytes(stream).is_some()
+}
+
 /// Counts every connection that sends a request, and never answers it. Each
-/// socket stays open, so only the client can end the call.
+/// socket stays open, so only the client can end the call. `GET /__count`
+/// answers with the count so far and is not counted itself.
 fn slow_server(count: Arc<AtomicUsize>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
     let port = listener.local_addr().expect("slow server address").port();
@@ -155,7 +177,17 @@ fn slow_server(count: Arc<AtomicUsize>) -> u16 {
             };
             let count = Arc::clone(&count);
             thread::spawn(move || {
-                if read_request_head(&mut stream) {
+                if let Some(head) = read_request_head_bytes(&mut stream) {
+                    if head.starts_with(b"GET /__count ") {
+                        use std::io::Write;
+                        let body = count.load(Ordering::SeqCst).to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        return;
+                    }
                     count.fetch_add(1, Ordering::SeqCst);
                 }
                 std::mem::forget(stream);
@@ -329,4 +361,38 @@ fn settle_count_sees_a_request_sent_again() {
 fn settle_count_gives_up_when_the_count_never_comes() {
     let count = AtomicUsize::new(0);
     assert_eq!(settle_count(&count, 2, Duration::from_millis(100)), 0);
+}
+
+#[test]
+fn slow_server_count_endpoint_reports_without_counting_itself() {
+    use std::io::Write;
+    let count = Arc::new(AtomicUsize::new(0));
+    let port = slow_server(Arc::clone(&count));
+    let get_count = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to slow server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .write_all(b"GET /__count HTTP/1.1\r\nHost: x\r\n\r\n")
+            .expect("write count request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read count response");
+        response
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("count response body")
+            .to_string()
+    };
+    assert_eq!(get_count(), "0");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let mut ping = TcpStream::connect(("127.0.0.1", port)).expect("connect to slow server");
+    ping.write_all(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        .expect("write ping request");
+    assert_eq!(settle_count(&count, 1, Duration::from_secs(5)), 1);
+    assert_eq!(get_count(), "1");
+    drop(ping);
 }
