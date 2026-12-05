@@ -1,7 +1,7 @@
 use super::literal::rust_literal;
 use super::method::{emit_method, has_declared_errors, is_ndjson};
 use crate::domain::ir::names::NameRegistry;
-use crate::domain::ir::operations::{MediaKind, OperationIR};
+use crate::domain::ir::operations::{MediaKind, OperationIR, RetryClassIR};
 use crate::domain::ir::typemap::TypeMap;
 use crate::domain::{FileBearerAuth, ManagedAuth};
 
@@ -208,6 +208,38 @@ fn parse_http_date(value: &str) -> Option<std::time::SystemTime> {
 }
 "#;
 
+/// Emitted only when an operation has the class `idempotency-key`. The default key
+/// of one call. A request that already holds the header `idempotency-key` (any
+/// value) keeps it: the header parameter wins over the option, the option over the default.
+const IDEMPOTENCY_KEY_HELPERS: &str = r#"/// 32 hex digits from two `RandomState` hashes. No dependency.
+#[allow(dead_code)]
+fn new_idempotency_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let high = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let low = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{high:016x}{low:016x}")
+}
+
+/// Sets the `Idempotency-Key` of one call. The value is marked sensitive, so a
+/// `Debug` print of the request hides it.
+#[allow(dead_code)]
+fn with_idempotency_key(req: reqwest::blocking::RequestBuilder, options: &CallOptions) -> reqwest::blocking::RequestBuilder {
+    let held = req.try_clone().and_then(|r| r.build().ok()).is_some_and(|r| r.headers().contains_key("idempotency-key"));
+    if held { return req; }
+    let from_option = options.idempotency_key.as_deref().and_then(|v| reqwest::header::HeaderValue::from_str(v).ok());
+    let mut value = match from_option {
+        Some(value) => value,
+        None => match reqwest::header::HeaderValue::from_str(&new_idempotency_key()) {
+            Ok(value) => value,
+            Err(_) => return req,
+        },
+    };
+    value.set_sensitive(true);
+    req.header("idempotency-key", value)
+}
+
+"#;
+
 const AUTH_REFRESH: &str = r#"/// Sends like `send_with_retry`. After a final 401, a call whose token came from a
 /// token source (`token_source`) and whose class allows it is sent one more time
 /// with the headers that `refresh` builds again. The re-send does not sleep, never
@@ -255,7 +287,7 @@ fn send_with_refresh(
         None => None,
     };
     let fresh = refresh()?;
-    let attempt = CallOptions { deadline: left, cancel: options.cancel.clone() };
+    let attempt = CallOptions { deadline: left, cancel: options.cancel.clone(), idempotency_key: None };
     send_with_options(again.headers(fresh), &attempt).map_err(|err| match (err, options.deadline) {
         (ClientError::DeadlineExceeded(_), Some(whole)) => ClientError::DeadlineExceeded(whole),
         (err, _) => err,
@@ -442,11 +474,18 @@ fn emit_inner(
     out.push_str("    pub fn cancel(&self) { self.0.store(true, Ordering::SeqCst); }\n");
     out.push_str("    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }\n");
     out.push_str("}\n\n");
-    out.push_str("/// Per-call options. `CallOptions::default()` means: no deadline, no cancel.\n");
+    out.push_str(
+        "/// Per-call options. `CallOptions::default()` means: no deadline, no cancel, no key.\n",
+    );
     out.push_str("#[derive(Clone, Default)]\n");
     out.push_str("pub struct CallOptions {\n");
     out.push_str("    pub deadline: Option<Duration>,\n");
     out.push_str("    pub cancel: Option<CancelToken>,\n");
+    out.push_str(
+        "    /// The `Idempotency-Key` of this call, for an `idempotency-key` operation\n",
+    );
+    out.push_str("    /// whose request has no such header. `None` means: the client makes one.\n");
+    out.push_str("    pub idempotency_key: Option<String>,\n");
     out.push_str("}\n\n");
     out.push_str(RETRY_TYPES);
     if ops.iter().any(|op| has_declared_errors(op, tm)) {
@@ -754,7 +793,7 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
     loop {
         let next = if attempt < max { req.try_clone() } else { None };
         let attempt_options = match deadline_at {
-            Some(at) => CallOptions { deadline: Some(at.saturating_duration_since(clock.now())), cancel: options.cancel.clone() },
+            Some(at) => CallOptions { deadline: Some(at.saturating_duration_since(clock.now())), cancel: options.cancel.clone(), idempotency_key: None },
             None => options.clone(),
         };
         let result = send_with_options(req, &attempt_options).map_err(|err| match (err, options.deadline) {
@@ -787,6 +826,12 @@ fn send_with_retry(policy: &TransportPolicy, req: reqwest::blocking::RequestBuil
     }
 }
 "#);
+    if ops
+        .iter()
+        .any(|op| op.retry_class == RetryClassIR::IdempotencyKey && !super::method::is_ndjson(op))
+    {
+        out.push_str(IDEMPOTENCY_KEY_HELPERS);
+    }
     if auth.is_some() || managed.is_some() {
         out.push_str(AUTH_REFRESH);
     }

@@ -673,3 +673,85 @@ fn the_legacy_ndjson_upload_keeps_the_blocking_body() {
         assert!(!out.contains(absent), "legacy has {absent}: {out}");
     }
 }
+
+const KEYED_SPEC: &str = r##"{"paths":{
+  "/thing":{"get":{"operationId":"getThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok"}}}},
+  "/thing/create":{"post":{"operationId":"postThing","x-retry-class":"idempotency-key","responses":{"200":{"description":"ok"}}}}
+}}"##;
+
+#[test]
+fn an_idempotency_key_operation_emits_the_default_key_helper() {
+    let out = render_spec(KEYED_SPEC);
+    assert!(out.contains("fn new_idempotency_key() -> String"), "{out}");
+    assert!(
+        out.contains("fn with_idempotency_key(req: reqwest::blocking::RequestBuilder, options: &CallOptions)"),
+        "{out}"
+    );
+    assert!(out.contains("set_sensitive(true)"), "{out}");
+    assert!(
+        out.contains("pub idempotency_key: Option<String>,"),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("req = with_idempotency_key(req, &options);")
+            .count(),
+        1,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_document_without_an_idempotency_key_operation_has_no_key_helper() {
+    let out = render_spec(SAFE_READ_SPEC);
+    assert!(!out.contains("with_idempotency_key"), "{out}");
+    assert!(!out.contains("new_idempotency_key"), "{out}");
+    assert!(
+        out.contains("pub idempotency_key: Option<String>,"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_default_key_is_set_after_the_token_headers_and_before_the_send() {
+    let out = file_bearer_out(KEYED_SPEC);
+    let method = &out[out
+        .find("fn post_thing_with(")
+        .expect("post_thing_with method")..];
+    let headers = method
+        .find("req = req.headers(request_headers);")
+        .expect("token headers");
+    let key = method
+        .find("req = with_idempotency_key(req, &options);")
+        .expect("default key");
+    let slot = method.find("acquire_slot_with(").expect("admission slot");
+    assert!(headers < key, "{method}");
+    assert!(key < slot, "{method}");
+}
+
+#[test]
+fn the_target_client_sets_the_default_key_on_the_same_request() {
+    let out = render_for_target(KEYED_SPEC);
+    assert_eq!(
+        out.matches("req = with_idempotency_key(req, &options);")
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(
+        out.contains("fn with_idempotency_key(req: reqwest::blocking::RequestBuilder"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_call_options_literals_name_the_key_field() {
+    let refresh = file_bearer_out(KEYED_SPEC);
+    assert!(
+        refresh.contains(
+            "CallOptions { deadline: left, cancel: options.cancel.clone(), idempotency_key: None }"
+        ),
+        "{refresh}"
+    );
+    let out = render_spec(KEYED_SPEC);
+    assert!(out.contains("idempotency_key: None },"), "{out}");
+}

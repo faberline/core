@@ -366,6 +366,10 @@ pub(super) fn emit_method(
         m.push_str("        req = req.header(\"Accept\", \"application/x-ndjson\");\n");
     }
 
+    if let (true, Some("IdempotencyKey")) = (twin, retry_class) {
+        m.push_str("        req = with_idempotency_key(req, &options);\n");
+    }
+
     // An NDJSON response keeps the admission slot for as long as its iterator lives.
     let slot = if ndjson_resp { "slot" } else { "_slot" };
     if twin {
