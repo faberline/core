@@ -281,7 +281,7 @@ tokio = { version = "1", features = ["rt", "time"] }
         // (mode, fail_first, expected requests, expected stdout)
         ("safe_policy", 1, 2, "ok true"),
         ("never_policy", 1, 1, "err"),
-        ("keyed_nokey_policy", 1, 1, "err"),
+        ("keyed_nokey_policy", 1, 2, "ok true"),
         ("keyed_key_policy", 1, 2, "ok true"),
         ("safe_nopolicy", 1, 1, "err"),
         ("plain_policy", 1, 1, "err"),
@@ -824,13 +824,13 @@ fn refresh_cases() -> Vec<RefreshCase> {
         ),
         case(
             "keyed_nokey_401",
-            vec![unauthorized()],
+            vec![unauthorized(), fast()],
             vec![],
-            Hook::Nothing,
+            Hook::WriteNewToken,
             true,
-            1,
-            vec![old],
-            "err",
+            2,
+            vec![old, new],
+            "ok true",
         ),
         case(
             "keyed_empty_401",
@@ -1107,5 +1107,273 @@ tokio = { version = "1", features = ["rt", "time"] }
         }
     }
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A consumer for the default idempotency key. It prints the outcome of one mode.
+const KEY_CONSUMER: &str = r#"use std::time::Duration;
+
+use generated_retry::client::{CallOptions, Client, ClientError, RetryPolicy, TransportPolicy};
+
+fn retrying() -> TransportPolicy {
+    TransportPolicy {
+        retry: Some(RetryPolicy { max_attempts: 3, delay: |_| Duration::from_millis(1), ..RetryPolicy::default() }),
+        ..TransportPolicy::default()
+    }
+}
+
+fn line<T>(result: Result<T, ClientError>, ok: impl Fn(&T) -> String) -> String {
+    match result {
+        Ok(value) => ok(&value),
+        Err(err) => format!("err {err}|{err:?}"),
+    }
+}
+
+macro_rules! show {
+    ($call:expr) => {
+        line($call, |p| format!("ok {}", p.ok))
+    };
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().expect("mode");
+    let base_url = args.next().expect("base url");
+    let client = Client::with_policy(base_url, retrying());
+    let text = match mode.as_str() {
+        "default" => show!(client.keyed(None)),
+        "two_calls" => {
+            let first = show!(client.keyed(None));
+            let second = show!(client.keyed(None));
+            format!("{first} {second}")
+        }
+        "option" => show!(client.keyed_with(None, CallOptions { idempotency_key: Some("k2".to_string()), ..Default::default() })),
+        "header_wins" => show!(client.keyed_with(Some("k1".to_string()), CallOptions { idempotency_key: Some("k2".to_string()), ..Default::default() })),
+        "empty_key" => show!(client.keyed(Some(String::new()))),
+        "other_classes" => {
+            let safe = show!(client.safe_read());
+            let never = show!(client.never_retry());
+            let plain = show!(client.plain());
+            format!("{safe} {never} {plain}")
+        }
+        other => panic!("unknown mode {other}"),
+    };
+    println!("{text}");
+}
+"#;
+
+/// The request line and every value of the `idempotency-key` header of one request.
+type KeyLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+/// Records each request. The first `fail_first` requests get a 503; the rest get `{"ok":true}`.
+fn key_server(fail_first: usize) -> (SocketAddr, KeyLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind key server");
+    let addr = listener.local_addr().expect("key server address");
+    let log: KeyLog = Arc::new(Mutex::new(Vec::new()));
+    let for_thread = Arc::clone(&log);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept key request");
+            let head = read_head_text(&mut stream);
+            let request_line = head.lines().next().unwrap_or("").to_string();
+            let values: Vec<String> = head
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("idempotency-key")
+                            .then(|| value.trim().to_string())
+                    })
+                })
+                .collect();
+            let seen = {
+                let mut log = for_thread.lock().expect("lock key log");
+                log.push((request_line, values));
+                log.len() - 1
+            };
+            let reply = if seen < fail_first {
+                FAIL_REPLY
+            } else {
+                FAST_REPLY
+            };
+            let _ = stream.write_all(reply);
+        }
+    });
+    (addr, log)
+}
+
+/// Panics unless every request holds exactly one non-empty key and all keys are equal.
+fn assert_stable_key(log: &[(String, Vec<String>)]) {
+    assert!(!log.is_empty(), "no request was logged");
+    let first = log[0].1.first().cloned().unwrap_or_default();
+    for (line, values) in log {
+        assert_eq!(
+            values.len(),
+            1,
+            "{line}: one key header expected, got {values:?}"
+        );
+        assert!(!values[0].is_empty(), "{line}: the key is empty");
+        assert_eq!(values[0], first, "{line}: the key changed between attempts");
+    }
+}
+
+/// Generates the Rust client, builds `KEY_CONSUMER` against it and returns the
+/// temp root and the consumer binary. With `mutate`, each retry sends a new key
+/// (the negative control).
+fn build_key_client(label: &str, mutate: bool) -> (PathBuf, PathBuf) {
+    let root = temp_dir(label);
+    let source = root.join("src");
+    let target = TargetProfile::Rust(RustTarget::Rust2021);
+    let generated =
+        generate_for_target(SPEC, &opts(target), target).expect("generate Rust key client");
+    materialize(&generated, &source);
+    fs::rename(source.join("mod.rs"), source.join("lib.rs")).expect("install Rust lib root");
+    if mutate {
+        let path = source.join("client.rs");
+        let before = fs::read_to_string(&path).expect("read generated client");
+        let retry_line = "                req = next;\n";
+        assert_eq!(
+            before.matches(retry_line).count(),
+            1,
+            "retry line of send_with_retry"
+        );
+        let after = before.replace(
+            retry_line,
+            "                req = next.headers({ let mut fresh = reqwest::header::HeaderMap::new(); fresh.insert(\"idempotency-key\", reqwest::header::HeaderValue::from_str(&format!(\"{:032x}\", clock.random().to_bits())).expect(\"hex key\")); fresh });\n",
+        );
+        assert_ne!(before, after, "the mutation changed the client");
+        fs::write(&path, after).expect("write mutated generated client");
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[package]
+name = "generated_retry"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+"#,
+    )
+    .expect("write generated Rust manifest");
+    crate::workspace_lock::pin_generated_dependency_lock(&root);
+    fs::write(source.join("main.rs"), KEY_CONSUMER).expect("write generated Rust consumer");
+    let build = Command::new("cargo")
+        .arg("build")
+        .arg("--quiet")
+        .arg("--offline")
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output()
+        .expect("spawn cargo build for generated key client");
+    assert_success(&build, "compile generated Rust key client");
+    let binary = root.join("target/debug/generated_retry");
+    (root, binary)
+}
+
+fn is_hex_key(value: &str) -> bool {
+    value.len() == 32 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[test]
+fn generated_rust_client_default_idempotency_key() {
+    let (root, binary) = build_key_client("rust-key", false);
+
+    // (mode, fail_first, expected stdout, expected requests)
+    let cases: [(&str, usize, &str, usize); 6] = [
+        ("default", 2, "ok true", 3),
+        ("two_calls", 0, "ok true ok true", 2),
+        ("option", 1, "ok true", 2),
+        ("header_wins", 1, "ok true", 2),
+        ("empty_key", 0, "ok true", 1),
+        ("other_classes", 0, "ok true ok true ok true", 3),
+    ];
+    for (mode, fail_first, stdout, expected) in cases {
+        let (addr, log) = key_server(fail_first);
+        let out = run(&binary, mode, addr);
+        assert_success(&out, mode);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            stdout,
+            "{mode}"
+        );
+        let log = log.lock().expect("lock key log").clone();
+        assert_eq!(log.len(), expected, "{mode} request count");
+        match mode {
+            // a, b: one key on the first attempt, the same key on each retry.
+            "default" => {
+                assert_stable_key(&log);
+                assert!(is_hex_key(&log[0].1[0]), "{mode} key: {:?}", log[0].1);
+            }
+            // c: a new call gets a new key.
+            "two_calls" => {
+                for (line, values) in &log {
+                    assert_eq!(values.len(), 1, "{line}: {values:?}");
+                    assert!(is_hex_key(&values[0]), "{line}: {values:?}");
+                }
+                assert_ne!(log[0].1[0], log[1].1[0], "a new call gets a new key");
+            }
+            // d: the caller key of the option, and the declared header, win over the default.
+            "option" => {
+                for (line, values) in &log {
+                    assert_eq!(values, &vec!["k2".to_string()], "{line}");
+                }
+            }
+            "header_wins" => {
+                for (line, values) in &log {
+                    assert_eq!(values, &vec!["k1".to_string()], "{line}");
+                }
+            }
+            // d: any value, even empty, counts as a key, so no default key is made.
+            "empty_key" => assert_eq!(log[0].1, vec![String::new()]),
+            // e: safe-read and plain calls send no key.
+            "other_classes" => {
+                let lines: Vec<&str> = log.iter().map(|(line, _)| line.as_str()).collect();
+                assert!(
+                    lines[0].contains("/safe")
+                        && lines[1].contains("/never")
+                        && lines[2].contains("/plain"),
+                    "{lines:?}"
+                );
+                for (line, values) in &log {
+                    assert!(values.is_empty(), "{line}: {values:?}");
+                }
+            }
+            other => unreachable!("unknown mode {other}"),
+        }
+    }
+
+    // f: a failed call keeps the key out of its text.
+    let (addr, log) = key_server(3);
+    let out = run(&binary, "default", addr);
+    assert_success(&out, "default, failing");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.trim().starts_with("err"), "{stdout}");
+    let log = log.lock().expect("lock key log").clone();
+    assert_eq!(log.len(), 3, "failing call request count");
+    let key = log[0].1[0].clone();
+    assert!(
+        !stdout.contains(&key),
+        "the error text holds the key: {stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generated_rust_client_fresh_key_per_attempt_fails_the_stable_key_check() {
+    let (root, binary) = build_key_client("rust-key-fresh", true);
+    let (addr, log) = key_server(2);
+    let out = run(&binary, "default", addr);
+    assert_success(&out, "default with a fresh key per attempt");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok true");
+    let copy = log.lock().expect("lock key log").clone();
+    assert_eq!(copy.len(), 3, "fresh key request count");
+    assert!(
+        std::panic::catch_unwind(move || assert_stable_key(&copy)).is_err(),
+        "the stable-key check must fail for a new key on each attempt"
+    );
     let _ = fs::remove_dir_all(&root);
 }
