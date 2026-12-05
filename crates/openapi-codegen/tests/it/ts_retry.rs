@@ -96,7 +96,7 @@ await failure(() => client(2).mutateThing());
 // (d) an unclassified operation is sent once.
 await failure(() => client(3).plainThing());
 
-// (e) idempotency-key without a key is sent once.
+// (e) idempotency-key without a caller key gets a default key and is retried (3 requests).
 await failure(() => client(4).writeThing());
 
 // (e2) idempotency-key with a key is retried and succeeds on the third attempt.
@@ -262,7 +262,7 @@ fn run_contract(label: &str, http_client: HttpClient, axios_stub: bool) {
         (1000, 503), // 1: safe-read, always 503
         (1000, 503), // 2: non-retryable
         (1000, 503), // 3: unclassified
-        (1000, 503), // 4: idempotency-key without a key
+        (1000, 503), // 4: idempotency-key without a caller key
         (2, 503),    // 5: idempotency-key with a key, succeeds on the third attempt
         (1000, 503), // 6: no retry policy
         (1000, 404), // 7: safe-read, 404 is not retried
@@ -296,7 +296,7 @@ fn run_contract(label: &str, http_client: HttpClient, axios_stub: bool) {
     let seen: Vec<usize> = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
     assert_eq!(
         seen,
-        vec![3, 3, 1, 1, 1, 3, 1, 1, 1],
+        vec![3, 3, 1, 1, 3, 3, 1, 1, 1],
         "{label}: requests per server (safe-read 0/1/6/7, non-retryable 2, unclassified 3, idempotency-key 4/5, deadline 8)"
     );
     fs::remove_dir_all(root).expect("remove retry temp directory");
@@ -627,11 +627,12 @@ const hang = setTimeout(() => {
 hang.unref();
 
 // `plan[n]` is the status of call n; the last status repeats.
-const state = { plan: [401], calls: [], hangFirst: false, beforeAnswer: null };
+const state = { plan: [401], calls: [], keys: [], hangFirst: false, beforeAnswer: null };
 
 async function answer(headers, signal) {
   const n = state.calls.length;
   state.calls.push(headers.Authorization ?? null);
+  state.keys.push(headers["Idempotency-Key"] ?? null);
   if (state.beforeAnswer) await state.beforeAnswer(n);
   if (state.hangFirst && n === 0) {
     await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
@@ -658,6 +659,7 @@ const statusOf = (error) => error?.status ?? error?.response?.status;
 function reset(plan, options = {}) {
   state.plan = plan;
   state.calls = [];
+  state.keys = [];
   state.hangFirst = false;
   state.beforeAnswer = null;
   Object.assign(state, options);
@@ -701,13 +703,17 @@ async function refreshCases() {
     check("2", state.calls.length === 2, JSON.stringify(state.calls));
   }
 
-  // 3. A write re-sends only with a non-empty Idempotency-Key.
+  // 3. A write re-sends with a default or a caller Idempotency-Key.
   const writeArgs = { method: "POST", path: "/write", retryClass: "idempotency-key" };
   await writeFile(tokenPath, "old\n");
   reset([401, 200], { beforeAnswer: rotateOnFirstCall });
   const noKey = await outcome(request(fresh({ retry: retryPolicy() }), writeArgs));
-  check("3a", noKey.error !== undefined && statusOf(noKey.error) === 401, String(noKey.error));
-  check("3a", state.calls.length === 1, JSON.stringify(state.calls));
+  check("3a", noKey.error === undefined, String(noKey.error));
+  check("3a", JSON.stringify(state.calls) === '["Bearer old","Bearer new"]', JSON.stringify(state.calls));
+  // Rule b: the 401 re-send carries the same Idempotency-Key as the first send.
+  const uuid = /^[0-9a-f-]{36}$/;
+  check("3a", state.keys.length === 2 && typeof state.keys[0] === "string" && uuid.test(state.keys[0]), JSON.stringify(state.keys));
+  check("3a", state.keys[1] === state.keys[0], JSON.stringify(state.keys));
   for (const args of [
     { method: "DELETE", path: "/mutate", retryClass: "non-retryable" },
     { method: "GET", path: "/plain" },
@@ -970,4 +976,253 @@ fn axios_backend_refresh_on_401_managed() {
         "axios",
         RefreshAuth::Managed,
     );
+}
+
+/// The idempotency-key contract (rules a to f): the generated client adds one
+/// default `Idempotency-Key` for each call of an `idempotency-key` operation.
+const KEY_CONTRACT: &str = r##"import { request } from "./generated/runtime.ts";
+import { inspect } from "node:util";
+
+const transportKind = "__TRANSPORT__";
+const baseUrl = "http://127.0.0.1:9";
+
+const hang = setTimeout(() => {
+  console.error("hang");
+  process.exit(2);
+}, 20000);
+hang.unref();
+
+// `plan[n]` is the status of request n of one call; the last status repeats.
+const state = { plan: [200], seen: [] };
+
+async function answer(headers) {
+  const n = state.seen.length;
+  state.seen.push({ ...headers });
+  return state.plan[Math.min(n, state.plan.length - 1)];
+}
+
+function reset(plan) {
+  state.plan = plan;
+  state.seen = [];
+}
+
+const fakeFetch = async (_url, init) => {
+  const status = await answer(init.headers);
+  return { ok: status < 400, status, headers: new Headers(), async json() { return { ok: true }; } };
+};
+// The failure has the shape of a real AxiosError: the request config (with the
+// headers) sits on the error, and toJSON puts the config into JSON.stringify.
+const fakeAxios = async (cfg) => {
+  const status = await answer(cfg.headers);
+  if (status >= 400) {
+    throw Object.assign(new Error(`HTTP ${status}`), {
+      response: {
+        status,
+        headers: {},
+        config: cfg,
+        request: { _header: JSON.stringify(cfg.headers) },
+      },
+      config: cfg,
+      request: { _header: JSON.stringify(cfg.headers) },
+      toJSON() {
+        return { message: this.message, config: this.config };
+      },
+    });
+  }
+  return { data: { ok: true } };
+};
+const transport = transportKind === "fetch" ? { fetch: fakeFetch } : { axios: { request: fakeAxios } };
+
+const writeArgs = { method: "POST", path: "/write", retryClass: "idempotency-key" };
+const retryPolicy = () => ({ maxAttempts: 3, sleep: async () => {}, delayMs: () => 0 });
+const fresh = (extra = {}) => ({ baseUrl, ...transport, ...extra });
+const statusOf = (error) => error?.status ?? error?.response?.status;
+const UUID = /^[0-9a-f-]{36}$/;
+
+async function outcome(promise) {
+  try {
+    return { value: await promise };
+  } catch (error) {
+    return { error };
+  }
+}
+
+function check(label, condition, detail) {
+  if (!condition) throw new Error(`${label}: ${detail}`);
+}
+
+// Every attempt of one call sends the same key, and the key is a UUID.
+function assertStable(seen) {
+  const first = seen[0]["Idempotency-Key"];
+  check("ab", typeof first === "string" && UUID.test(first), JSON.stringify(seen));
+  for (const headers of seen) {
+    check("ab", headers["Idempotency-Key"] === first, JSON.stringify(seen));
+  }
+}
+
+const hasKeyName = (headers) => Object.keys(headers).some((name) => name.toLowerCase() === "idempotency-key");
+
+async function keyCases() {
+  // a, b: one key before the first attempt, the same key in the retries.
+  reset([503, 503, 200]);
+  const first = await outcome(request(fresh({ retry: retryPolicy() }), writeArgs));
+  check("a", first.error === undefined, String(first.error));
+  check("a", state.seen.length === 3, JSON.stringify(state.seen));
+  assertStable(state.seen);
+  const firstKey = state.seen[0]["Idempotency-Key"];
+
+  // c: a new call gets a new key.
+  reset([200]);
+  const second = await outcome(request(fresh(), writeArgs));
+  check("c", second.error === undefined, String(second.error));
+  check("c", state.seen.length === 1, JSON.stringify(state.seen));
+  const secondKey = state.seen[0]["Idempotency-Key"];
+  check("c", typeof secondKey === "string" && secondKey !== firstKey, `${firstKey} ${secondKey}`);
+
+  // d: a caller key wins; the client adds none. The config name is in lower case.
+  reset([503, 200]);
+  const configKey = await outcome(request(fresh({ retry: retryPolicy(), headers: { "idempotency-key": "k1" } }), writeArgs));
+  check("d", configKey.error === undefined, String(configKey.error));
+  check("d", state.seen.length === 2, JSON.stringify(state.seen));
+  for (const headers of state.seen) {
+    check("d", headers["idempotency-key"] === "k1", JSON.stringify(state.seen));
+    check("d", !("Idempotency-Key" in headers), JSON.stringify(state.seen));
+  }
+
+  // d: a per-call caller key wins too.
+  reset([503, 200]);
+  const callKey = await outcome(request(fresh({ retry: retryPolicy() }), { ...writeArgs, headers: { "Idempotency-Key": "k2" } }));
+  check("d", callKey.error === undefined, String(callKey.error));
+  check("d", state.seen.length === 2, JSON.stringify(state.seen));
+  check("d", state.seen[0]["Idempotency-Key"] === "k2" && state.seen[1]["Idempotency-Key"] === "k2", JSON.stringify(state.seen));
+
+  // e: an operation without the class idempotency-key gets no default key.
+  for (const args of [
+    { method: "GET", path: "/read", retryClass: "safe-read" },
+    { method: "DELETE", path: "/mutate", retryClass: "non-retryable" },
+    { method: "GET", path: "/plain" },
+  ]) {
+    reset([503, 200]);
+    await outcome(request(fresh({ retry: retryPolicy() }), args));
+    check("e", state.seen.length >= 1, `${args.path}: no request`);
+    for (const headers of state.seen) {
+      check("e", !hasKeyName(headers), `${args.path}: ${JSON.stringify(headers)}`);
+    }
+  }
+
+  // f: an empty caller key counts as given: no default key, and the call is sent once.
+  reset([503, 200]);
+  const emptyKey = await outcome(request(fresh({ retry: retryPolicy(), headers: { "Idempotency-Key": "" } }), writeArgs));
+  check("f", emptyKey.error !== undefined && statusOf(emptyKey.error) === 503, String(emptyKey.error));
+  check("f", state.seen.length === 1, JSON.stringify(state.seen));
+  check("f", state.seen[0]["Idempotency-Key"] === "", JSON.stringify(state.seen));
+
+  // f: the default key is in no error text.
+  reset([503, 503, 503]);
+  const failed = await outcome(request(fresh({ retry: retryPolicy() }), writeArgs));
+  check("f", failed.error !== undefined, "the call did not fail");
+  const key = state.seen[0]["Idempotency-Key"];
+  check("f", typeof key === "string" && key.length > 0, JSON.stringify(state.seen));
+  for (const text of [
+    String(failed.error),
+    JSON.stringify(failed.error),
+    failed.error?.message ?? "",
+    inspect(failed.error, { depth: null }),
+  ]) {
+    check("f", !text.includes(key), `the key is in an error text: ${text}`);
+  }
+}
+
+await keyCases();
+console.log("ok");
+"##;
+
+fn key_contract(
+    label: &str,
+    http_client: HttpClient,
+    transport: &str,
+    mutate: bool,
+) -> Result<(), String> {
+    let root = temp_dir(label);
+    let generated_dir = root.join("generated");
+    let output = generate(SPEC, &opts(http_client)).expect("generate TypeScript client");
+    output
+        .write_to_dir(&generated_dir)
+        .expect("write generated output");
+    make_node_runnable(&generated_dir);
+    if mutate {
+        // Negative control: a client that makes a new key in each attempt.
+        let runtime = generated_dir.join("runtime.ts");
+        let before = fs::read_to_string(&runtime).expect("read generated runtime");
+        let after = before.replacen(
+            "    const release = await acquireAdmission(config, url);\n",
+            "    args = { ...args, headers: { ...args.headers, \"Idempotency-Key\": (globalThis as any).crypto.randomUUID() } };\n    const release = await acquireAdmission(config, url);\n",
+            1,
+        );
+        assert_ne!(before, after, "{label}: the mutation did not apply");
+        fs::write(&runtime, after).expect("write mutated runtime");
+    }
+    if transport == "axios" {
+        write_refresh_axios_stub(&root);
+    }
+    let script = root.join("contract.ts");
+    fs::write(&script, KEY_CONTRACT.replace("__TRANSPORT__", transport))
+        .expect("write key contract script");
+    let run = Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg("--no-warnings")
+        .arg(&script)
+        .output()
+        .expect("spawn node");
+    let stdout = String::from_utf8_lossy(&run.stdout).trim_end().to_string();
+    if !run.status.success() || stdout != "ok" {
+        return Err(format!(
+            "{label} key contract failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    fs::remove_dir_all(root).expect("remove key contract temp directory");
+    Ok(())
+}
+
+#[test]
+fn fetch_backend_default_idempotency_key() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    key_contract("default-key-fetch", HttpClient::Fetch, "fetch", false)
+        .expect("fetch backend default key");
+}
+
+#[test]
+fn axios_backend_default_idempotency_key() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    key_contract("default-key-axios", HttpClient::Axios, "axios", false)
+        .expect("axios backend default key");
+}
+
+#[test]
+fn fetch_backend_fresh_key_per_attempt_fails_the_stable_key_check() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    let err = key_contract("fresh-key-fetch", HttpClient::Fetch, "fetch", true)
+        .expect_err("a new key per attempt must fail the stable-key check");
+    assert!(err.contains("Idempotency-Key"), "{err}");
+}
+
+#[test]
+fn axios_backend_fresh_key_per_attempt_fails_the_stable_key_check() {
+    if !node_is_installed() {
+        eprintln!("skipping: node is not installed");
+        return;
+    }
+    let err = key_contract("fresh-key-axios", HttpClient::Axios, "axios", true)
+        .expect_err("a new key per attempt must fail the stable-key check");
+    assert!(err.contains("Idempotency-Key"), "{err}");
 }

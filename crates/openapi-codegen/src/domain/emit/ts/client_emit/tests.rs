@@ -600,3 +600,23 @@ fn runtimes_export_retry_types_and_one_send_loop() {
         }
     }
 }
+
+#[test]
+fn runtime_creates_a_default_idempotency_key_for_each_backend() {
+    for runtime in [
+        emit_runtime(HttpClient::Fetch, None),
+        emit_runtime(HttpClient::Axios, None),
+    ] {
+        assert!(
+            runtime.contains("function withIdempotencyKey("),
+            "{runtime}"
+        );
+        assert_eq!(
+            runtime
+                .matches("args = withIdempotencyKey(config, args);")
+                .count(),
+            1,
+            "{runtime}"
+        );
+    }
+}
