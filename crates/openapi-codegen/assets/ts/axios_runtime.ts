@@ -293,6 +293,47 @@ function hasIdempotencyKey(config: ClientConfig, args: RequestArgs): boolean {
   );
 }
 
+function newIdempotencyKey(): string {
+  const c = (globalThis as any).crypto;
+  if (typeof c?.randomUUID !== "function") {
+    throw new Error("no secure random source for the Idempotency-Key");
+  }
+  return c.randomUUID();
+}
+
+/**
+ * Returns `args` with a default `Idempotency-Key` header for an `idempotency-key`
+ * call whose caller gave no `Idempotency-Key` header (any value, also empty, counts as given).
+ * `request` calls it one time, so every attempt and the 401 re-send share the key.
+ */
+function withIdempotencyKey(config: ClientConfig, args: RequestArgs): RequestArgs {
+  if (args.retryClass !== "idempotency-key") return args;
+  const merged = { ...config.headers, ...args.headers };
+  if (Object.keys(merged).some((name) => name.toLowerCase() === "idempotency-key")) return args;
+  return { ...args, headers: { ...args.headers, "Idempotency-Key": newIdempotencyKey() } };
+}
+
+/**
+ * An axios error keeps the request headers in `config` and the request in `request`.
+ * Drop both before the error leaves `request`, so the Idempotency-Key reaches no error text (rule f).
+ * The status and the retry-after header stay, for `isUnauthorized`, `isRetryable` and `retryAfterOf`.
+ */
+function scrubAxiosFailure(error: unknown): unknown {
+  const failure = error as any;
+  if (typeof failure?.config === "object" && failure.config !== null) {
+    failure.config = { ...failure.config, headers: {} };
+    delete failure.request;
+  }
+  const response = failure?.response;
+  if (typeof response === "object" && response !== null) {
+    if (typeof response.config === "object" && response.config !== null) {
+      response.config = { ...response.config, headers: {} };
+    }
+    delete response.request;
+  }
+  return error;
+}
+
 /** Total attempts for this call: 1 unless a policy is set and the class allows a retry. */
 function retryAttempts(config: ClientConfig, args: RequestArgs): number {
   const retry = config.retry;
@@ -357,6 +398,7 @@ function retryAfterOf(error: unknown): string | undefined {
 }
 
 export async function request<T>(config: ClientConfig, args: RequestArgs, options?: CallOptions): Promise<T> {
+  args = withIdempotencyKey(config, args);
   const instance = config.axios ?? axios.create();
   assertTrustIsHonoured(config, config.axios);
   const url = new URL(config.baseUrl + args.path);
@@ -380,6 +422,8 @@ export async function request<T>(config: ClientConfig, args: RequestArgs, option
         data: args.body,
         headers: { "Content-Type": "application/json", ...config.headers, ...args.headers },
         signal: scope.signal,
+      }).catch((error: unknown) => {
+        throw scrubAxiosFailure(error);
       });
       if (args.expectBody === false) {
         return undefined as T;
