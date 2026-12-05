@@ -302,6 +302,26 @@ function hasIdempotencyKey(config: ClientConfig, args: RequestArgs): boolean {
   );
 }
 
+function newIdempotencyKey(): string {
+  const c = (globalThis as any).crypto;
+  if (typeof c?.randomUUID !== "function") {
+    throw new Error("no secure random source for the Idempotency-Key");
+  }
+  return c.randomUUID();
+}
+
+/**
+ * Returns `args` with a default `Idempotency-Key` header for an `idempotency-key`
+ * call whose caller gave no `Idempotency-Key` header (any value, also empty, counts as given).
+ * `request` calls it one time, so every attempt and the 401 re-send share the key.
+ */
+function withIdempotencyKey(config: ClientConfig, args: RequestArgs): RequestArgs {
+  if (args.retryClass !== "idempotency-key") return args;
+  const merged = { ...config.headers, ...args.headers };
+  if (Object.keys(merged).some((name) => name.toLowerCase() === "idempotency-key")) return args;
+  return { ...args, headers: { ...args.headers, "Idempotency-Key": newIdempotencyKey() } };
+}
+
 /** Total attempts for this call: 1 unless a policy is set and the class allows a retry. */
 function retryAttempts(config: ClientConfig, args: RequestArgs): number {
   const retry = config.retry;
@@ -358,6 +378,7 @@ function retryDelayMs(retry: RetryPolicy, attempt: number, retryAfter: string | 
 }
 
 export async function request<T>(config: ClientConfig, args: RequestArgs, options?: CallOptions): Promise<T> {
+  args = withIdempotencyKey(config, args);
   const doFetch = config.fetch ?? fetch;
   assertTrustIsHonoured(config, config.fetch);
   const url = new URL(config.baseUrl + args.path);
