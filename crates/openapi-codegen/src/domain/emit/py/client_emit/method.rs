@@ -166,6 +166,11 @@ pub(super) fn emit_method(
             ));
         }
     }
+    // The default key of one call. It is set before `_base_headers` is copied, so
+    // that a 401 re-send keeps the same key.
+    if ir.retry_class == RetryClassIR::IdempotencyKey && !is_ndjson(ir) {
+        m.push_str("        _headers = _with_idempotency_key(_headers)\n");
+    }
     // A retried call with a token source keeps the headers it was built with in
     // `_base_headers`. A 401 re-send builds fresh headers from them. `_auth_source`
     // is true when the token source returned a new dict, that is, when it has one.

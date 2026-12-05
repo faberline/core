@@ -464,6 +464,73 @@ fn ndjson_methods_get_no_retry_loop() {
     assert!(!out.contains("while True:"), "{out}");
 }
 
+fn four_operation_spec() -> Spec {
+    spec(
+        r##"{"paths":{
+  "/read":{"get":{"operationId":"readThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}},
+  "/write":{"post":{"operationId":"writeThing","x-retry-class":"idempotency-key","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}},
+  "/mutate":{"delete":{"operationId":"mutateThing","x-retry-class":"non-retryable","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}},
+  "/plain":{"get":{"operationId":"plainThing","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}
+}}"##,
+    )
+}
+
+#[test]
+fn default_idempotency_key_is_emitted_only_for_idempotency_key_operations() {
+    let s = four_operation_spec();
+    let tm = build_type_map(&s);
+    let out = emit(&operations::build(&s), &tm, Some(PythonTarget::Py311), None);
+
+    // writeThing has one sync and one async method; the other operations get no key.
+    assert_eq!(
+        out.matches("_headers = _with_idempotency_key(_headers)\n")
+            .count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("import uuid\n"), "{out}");
+    assert!(out.contains("def _with_idempotency_key("), "{out}");
+}
+
+#[test]
+fn client_without_an_idempotency_key_operation_has_no_uuid_import() {
+    let s = spec(
+        r##"{"paths":{
+  "/read":{"get":{"operationId":"readThing","x-retry-class":"safe-read","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}},
+  "/plain":{"get":{"operationId":"plainThing","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}
+}}"##,
+    );
+    let tm = build_type_map(&s);
+    let out = emit(&operations::build(&s), &tm, Some(PythonTarget::Py311), None);
+    assert!(!out.contains("import uuid"), "{out}");
+    assert!(!out.contains("_with_idempotency_key"), "{out}");
+}
+
+#[test]
+fn default_idempotency_key_is_set_before_the_token_source_copy() {
+    let s = four_operation_spec();
+    let tm = build_type_map(&s);
+    let auth =
+        FileBearerAuth::new("/tmp/t", ".svc.cluster.local", [FileBearerScheme::Http]).unwrap();
+    let out = emit_with(
+        &operations::build(&s),
+        &tm,
+        Some(PythonTarget::Py311),
+        Some(&auth),
+        None,
+    );
+    for head in ["    def write_thing(", "    async def write_thing("] {
+        let body = method_body(&out, head);
+        let key = body
+            .find("_headers = _with_idempotency_key(_headers)\n")
+            .unwrap_or_else(|| panic!("no default key in:\n{body}"));
+        let copy = body
+            .find("_base_headers = _headers\n")
+            .unwrap_or_else(|| panic!("no token source copy in:\n{body}"));
+        assert!(key < copy, "the key must be set before the copy:\n{body}");
+    }
+}
+
 #[test]
 fn clients_take_a_retry_policy() {
     let s = spec(r##"{"paths":{}}"##);

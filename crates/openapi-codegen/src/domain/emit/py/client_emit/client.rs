@@ -2,7 +2,7 @@ use super::literal::python_literal;
 use super::method::emit_method;
 use crate::domain::emit::py::pymap;
 use crate::domain::ir::names::NameRegistry;
-use crate::domain::ir::operations::OperationIR;
+use crate::domain::ir::operations::{OperationIR, RetryClassIR};
 use crate::domain::ir::typemap::TypeMap;
 use crate::domain::{FileBearerAuth, ManagedAuth, PythonTarget};
 
@@ -342,6 +342,17 @@ def _is_retryable(exc: BaseException) -> bool:
 
 "#;
 
+/// Emitted only when an operation has the class `idempotency-key`: the default
+/// key of one call. A header that already has the name `Idempotency-Key`
+/// (any case, any value) is the caller's choice and is kept.
+const IDEMPOTENCY_HELPERS: &str = r#"def _with_idempotency_key(headers: dict[str, Any]) -> dict[str, Any]:
+    if any(str(name).casefold() == "idempotency-key" for name in headers):
+        return headers
+    return {**headers, "Idempotency-Key": str(uuid.uuid4())}
+
+
+"#;
+
 /// The 401 helpers of a client with a token source (`file_bearer` or `managed`).
 /// Emitted after `RETRY_HELPERS`. The clock is `time.monotonic` without a policy,
 /// so a 401 re-send keeps its deadline either way.
@@ -386,11 +397,17 @@ pub fn emit_with(
     managed: Option<&ManagedAuth>,
 ) -> String {
     debug_assert!(auth.is_none() || managed.is_none());
+    let any_idempotency = ops
+        .iter()
+        .any(|op| op.retry_class == RetryClassIR::IdempotencyKey && !super::method::is_ndjson(op));
     let mut out = String::from(HEADER);
     out.push_str("from __future__ import annotations\n");
     out.push_str("import asyncio\n");
     out.push_str("import ssl\n");
     out.push_str("import time\n");
+    if any_idempotency {
+        out.push_str("import uuid\n");
+    }
     out.push_str("import inspect\n");
     out.push_str("import random as _random\n");
     out.push_str("import re\n");
@@ -576,6 +593,9 @@ pub fn emit_with(
             .replace("__EVENT_OPT__", &pymap::optional("asyncio.Event", target)),
     );
     out.push_str(&RETRY_HELPERS.replace("__RETRY_OPT__", &pymap::optional("RetryPolicy", target)));
+    if any_idempotency {
+        out.push_str(IDEMPOTENCY_HELPERS);
+    }
     if auth.is_some() || managed.is_some() {
         out.push_str(
             &AUTH_RETRY_HELPERS.replace("__RETRY_OPT__", &pymap::optional("RetryPolicy", target)),
