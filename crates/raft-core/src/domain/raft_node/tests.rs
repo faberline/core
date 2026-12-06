@@ -511,6 +511,53 @@ fn stale_append_does_not_reset_leader_silence() {
 }
 
 #[test]
+fn follower_commit_does_not_pass_the_last_new_entry() {
+    // Entries 4 and 5 are a stale tail from an old leader of term 2. The new
+    // leader's request below covers only up to index 3, so the follower may
+    // commit up to 3 and no further, even though its leader_commit is 5.
+    let membership = auto_membership(3);
+    let mut node = RaftNode::new(NodeId::new(1), &membership);
+    let entry = |index: u64, term: u64| crate::domain::entry::RaftEntry {
+        term: Term::new(term),
+        index: Index::new(index),
+        command: vec![index as u8],
+        kind: EntryKind::Command,
+    };
+    node.handle(
+        NodeId::new(2),
+        RaftMsg::Append(AppendReq {
+            term: Term::new(2),
+            leader: NodeId::new(2),
+            prev_log_index: Index::new(0),
+            prev_log_term: Term::new(0),
+            entries: vec![
+                entry(1, 1),
+                entry(2, 1),
+                entry(3, 1),
+                entry(4, 2),
+                entry(5, 2),
+            ],
+            leader_commit: Index::new(0),
+            read_round: 0,
+        }),
+    );
+    node.handle(
+        NodeId::new(2),
+        RaftMsg::Append(AppendReq {
+            term: Term::new(3),
+            leader: NodeId::new(2),
+            prev_log_index: Index::new(3),
+            prev_log_term: Term::new(1),
+            entries: Vec::new(),
+            leader_commit: Index::new(5),
+            read_round: 0,
+        }),
+    );
+
+    assert_eq!(node.commit_index(), Index::new(3));
+}
+
+#[test]
 fn election_reason_names_are_fixed() {
     assert_eq!(ElectionReason::Timeout.as_str(), "election timeout");
     assert_eq!(ElectionReason::TimeoutNow.as_str(), "timeout-now");

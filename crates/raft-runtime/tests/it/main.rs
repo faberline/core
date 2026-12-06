@@ -8,6 +8,7 @@ mod durable_layout;
 mod durable_persistence;
 mod election_logging;
 mod fenced_assignment;
+mod follower_apply_after_leader_change;
 mod full_group_restart;
 mod group_identity;
 mod group_membership_isolation;
