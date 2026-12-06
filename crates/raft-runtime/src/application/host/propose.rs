@@ -388,14 +388,38 @@ impl RaftHost {
                 _ = rx.changed() => {}
                 _ = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
+            let latched = self.shared.latched_failure.lock().unwrap().clone();
+            if let Some(failure) = latched {
+                return ProposalOutcome::DurabilityFailure {
+                    index: Some(seq),
+                    failure,
+                };
+            }
             if Instant::now() >= deadline {
+                let state = self.follower_state_summary().await;
                 return ProposalOutcome::Ambiguous {
                     index: Some(seq),
-                    reason: format!("raft: follower apply timeout at index {seq}"),
+                    reason: format!("raft: follower apply timeout at index {seq}; {state}"),
                 };
             }
         }
         ProposalOutcome::Completed { index: seq }
+    }
+
+    /// The node state that a follower apply timeout names, so the next
+    /// occurrence shows its own cause (#756).
+    async fn follower_state_summary(&self) -> String {
+        let applied = self.shared.completed_applied_index();
+        let n = self.shared.node.lock().await;
+        format!(
+            "role={:?} term={} commit_index={} last_index={} snapshot_index={} applied_index={}",
+            n.role(),
+            n.current_term().get(),
+            n.commit_index().get(),
+            n.last_index().get(),
+            n.snapshot_index().get(),
+            applied.get(),
+        )
     }
 
     /// The leader-side write target. The direct router, registry router, and

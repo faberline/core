@@ -125,8 +125,11 @@ impl RaftNode {
             }
         }
         let match_index = Index::new(req.prev_log_index.get() + req.entries.len() as u64);
-        if req.leader_commit > self.commit_index {
-            self.commit_index = req.leader_commit.min(self.last_index());
+        // Raft: commit no further than the last entry this request matched.
+        // A stale tail beyond `match_index` may come from an old leader.
+        let commit_bound = req.leader_commit.min(match_index);
+        if commit_bound > self.commit_index {
+            self.commit_index = commit_bound;
         }
         let term = self.current_term;
         self.send(
