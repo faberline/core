@@ -49,6 +49,13 @@ floor.
 | TypeScript | 5.0 | Records the compiler floor. |
 | Rust | 2021, 2024 | Rust 2024 escapes schema fields such as `gen` and preserves their wire names. |
 
+Both outputs of the Rust client, with and without a target profile, send every
+ordinary call on an async `reqwest` client inside a current-thread `tokio`
+runtime, so a cancel or a deadline closes the connection at once. The legacy
+output has no manifest, so a consumer adds `tokio = { version = "1", features =
+["rt", "time"] }` itself. A legacy NDJSON upload still streams its body on the
+blocking client.
+
 A project can pin defaults in `codegen.toml` under `[targets]`.
 
 ## Generate a subset of operations

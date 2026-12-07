@@ -251,7 +251,7 @@ fn managed_client_refuses_non_https_before_transport() {
     let slot = out
         .find("let _slot = self.acquire_slot_with(options.cancel.as_ref())?;")
         .expect("method acquires a slot");
-    let send = out.find("req.send()").expect("method sends");
+    let send = out.find("http.execute(").expect("method sends");
     assert!(guard < slot, "{out}");
     assert!(guard < send, "{out}");
 }
@@ -289,7 +289,7 @@ fn managed_client_fails_before_transport_on_an_empty_token_or_ca() {
 #[test]
 fn managed_client_never_retries_without_the_token() {
     let out = managed_out();
-    assert_eq!(out.matches("req.send()").count(), 1, "{out}");
+    assert_eq!(out.matches("http.execute(").count(), 1, "{out}");
     assert!(
         out.contains("headers.insert(AUTHORIZATION, value);"),
         "{out}"
@@ -394,7 +394,10 @@ fn declared_error_operations_keep_their_result_type_in_the_twin() {
         ),
         "{out}"
     );
-    assert!(out.contains("send_with_options(req, &options)?;"), "{out}");
+    assert!(
+        out.contains("send_with_options(&self.http_async, req, &options)?;"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -414,7 +417,9 @@ fn a_classified_operation_emits_its_retry_class() {
         "{out}"
     );
     assert!(
-        out.contains("send_with_retry(&self.policy, req, &options, RetryClass::SafeRead)"),
+        out.contains(
+            "send_with_retry(&self.http_async, &self.policy, req, &options, RetryClass::SafeRead)"
+        ),
         "{out}"
     );
 }
@@ -426,7 +431,10 @@ fn an_unclassified_operation_emits_no_retry_class() {
     );
     assert!(!out.contains("_RETRY_CLASS"), "{out}");
     assert!(!out.contains("send_with_retry(&self.policy"), "{out}");
-    assert!(out.contains("send_with_options(req, &options)"), "{out}");
+    assert!(
+        out.contains("send_with_options(&self.http_async, req, &options)"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -483,7 +491,7 @@ fn file_bearer_client_emits_send_with_refresh() {
         "{out}"
     );
     assert!(
-        out.contains("send_with_refresh(&self.policy, req, &options, RetryClass::SafeRead, token_source, &||"),
+        out.contains("send_with_refresh(&self.http_async, &self.policy, req, &options, RetryClass::SafeRead, token_source, &||"),
         "{out}"
     );
 }
@@ -504,7 +512,9 @@ fn client_without_a_token_source_has_no_refresh() {
     let out = render_spec(SAFE_READ_SPEC);
     assert!(!out.contains("send_with_refresh"), "{out}");
     assert!(
-        out.contains("send_with_retry(&self.policy, req, &options, RetryClass::SafeRead)"),
+        out.contains(
+            "send_with_retry(&self.http_async, &self.policy, req, &options, RetryClass::SafeRead)"
+        ),
         "{out}"
     );
 }
@@ -514,7 +524,10 @@ fn ndjson_and_unclassified_calls_keep_the_old_send() {
     let out = file_bearer_out(
         r##"{"paths":{"/plain":{"get":{"operationId":"getPlain","responses":{"200":{"description":"ok"}}}},"/items":{"get":{"operationId":"listItems","responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"$ref":"#/components/schemas/Item"}}}}}}}},"components":{"schemas":{"Item":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}}}"##,
     );
-    assert!(out.contains("send_with_options(req, &options)"), "{out}");
+    assert!(
+        out.contains("send_with_options(&self.http_async, req, &options)"),
+        "{out}"
+    );
     assert!(!out.contains("send_with_refresh(&self.policy"), "{out}");
 }
 
@@ -565,13 +578,17 @@ fn the_target_client_names_the_transport_response_once() {
 }
 
 #[test]
-fn the_legacy_client_keeps_the_transport_response() {
+fn the_legacy_client_has_one_client_response_type() {
     let ndjson = r##"{"paths":{"/logs":{"post":{"operationId":"uploadLogs","requestBody":{"required":true,"content":{"application/x-ndjson":{"schema":{"type":"object"}}}},"responses":{"200":{"description":"ok","content":{"application/x-ndjson":{"schema":{"type":"string"}}}}}}}}}"##;
     let ping = r##"{"paths":{"/ping":{"get":{"operationId":"ping","responses":{"200":{"description":"ok"}}}}}}"##;
-    for json in [GET_TASK_SPEC, ndjson, ping] {
+    for (name, json) in [("typed", GET_TASK_SPEC), ("ndjson", ndjson), ("ping", ping)] {
         let out = render_spec(json);
-        assert!(!out.contains("ClientResponse"), "{out}");
-        assert!(out.contains("reqwest::blocking::Response"), "{out}");
+        assert_eq!(
+            out.matches("reqwest::blocking::Response").count(),
+            2,
+            "{name}: {out}"
+        );
+        assert!(out.contains("enum ClientResponse {"), "{name}: {out}");
     }
 }
 
@@ -664,14 +681,53 @@ fn the_legacy_ndjson_upload_keeps_the_blocking_body() {
         out.contains(".body(reqwest::blocking::Body::new(NdjsonBodyReader::new(body)));"),
         "{out}"
     );
-    for absent in [
-        "send_ndjson",
-        "wrap_stream",
-        "upload_items_with",
-        "execute_async",
-    ] {
+    // The legacy `send_with_options` now calls `execute_async` (desk decision,
+    // faberline/aw#865), so that needle is not absent here. The plain text
+    // `send_ndjson` stays out of the check: it is in a doc comment of `SEND_ASYNC`
+    // that both outputs emit. Only the helper function is absent from the legacy output.
+    for absent in ["fn send_ndjson(", "wrap_stream", "upload_items_with"] {
         assert!(!out.contains(absent), "legacy has {absent}: {out}");
     }
+}
+
+#[test]
+fn the_legacy_client_uses_the_async_send_with_a_timeout() {
+    let out = render_spec(GET_TASK_SPEC);
+    assert!(
+        out.contains("fn send_with_options(http: &reqwest::Client,"),
+        "{out}"
+    );
+    assert!(out.contains("tokio::time::timeout"), "{out}");
+    let body = &out[out
+        .find("fn send_with_options(")
+        .expect("send_with_options")..];
+    let body = &body[..body.find("fn send_blocking(").expect("send_blocking")];
+    assert!(!body.contains("std::thread::spawn"), "{body}");
+}
+
+#[test]
+fn the_legacy_client_keeps_the_thread_path_for_a_streamed_body() {
+    let out = render_spec(GET_TASK_SPEC);
+    let at = out.find("fn send_blocking(").expect("send_blocking");
+    assert!(out[at..].contains("std::thread::spawn"), "{out}");
+}
+
+#[test]
+fn the_legacy_and_target_clients_share_the_send_text() {
+    let legacy = render_spec(GET_TASK_SPEC);
+    let target = render_for_target(GET_TASK_SPEC);
+    let slice = |out: &str| -> String {
+        let start = out
+            .find("fn send_with_options(")
+            .expect("send_with_options");
+        let end = out.find("fn send_blocking(").expect("send_blocking");
+        out[start..end].to_string()
+    };
+    assert_eq!(
+        slice(&legacy),
+        slice(&target),
+        "legacy:\n{legacy}\ntarget:\n{target}"
+    );
 }
 
 const KEYED_SPEC: &str = r##"{"paths":{

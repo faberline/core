@@ -1,5 +1,6 @@
 //! Rust emitter: read an OpenAPI 3.0/3.1/3.2 document and emit serde models
-//! plus a typed `reqwest::blocking` client.
+//! plus a typed client. The client sends on an async `reqwest` client inside a
+//! current-thread `tokio` runtime, and keeps the blocking client for streamed bodies.
 //!
 //! Pipeline: parse → `models.rs` (serde struct/alias per component schema) +
 //! `client.rs` (one `Client` method per operation) + `mod.rs`.
@@ -104,11 +105,9 @@ fn generate_impl(
     managed: Option<&ManagedAuth>,
 ) -> Result<GeneratedOutput, SpecParseError> {
     let spec: Spec = serde_json::from_str(spec_json).map_err(SpecParseError::new)?;
-    let extra: &[&str] = if target.is_some() {
-        &["ClientResponse"]
-    } else {
-        &[]
-    };
+    // Every Rust output defines `ClientResponse` in `client.rs`, so a schema of
+    // that name gets the suffix in both outputs.
+    let extra: &[&str] = &["ClientResponse"];
     let tm = build_rust_type_map_reserving(&spec, extra);
     let ops = operations::build(&spec);
 
@@ -560,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_named_client_response_gets_the_schema_suffix_for_a_target_only() {
+    fn a_model_named_client_response_gets_the_schema_suffix_in_every_output() {
         let spec = object_components_spec(&["ClientResponse"]);
         for target in [RustTarget::Rust2021, RustTarget::Rust2024] {
             let out = generate_for_target(&spec, &opts(), target).unwrap();
@@ -575,7 +574,12 @@ mod tests {
             );
         }
         let out = generate(&spec, &opts()).unwrap();
-        assert!(file(&out, "models.rs").contains("pub struct ClientResponse {"));
+        let models = file(&out, "models.rs");
+        assert!(
+            models.contains("pub struct ClientResponseSchema {"),
+            "{models}"
+        );
+        assert!(!models.contains("pub struct ClientResponse {"), "{models}");
     }
 
     #[test]
@@ -589,6 +593,15 @@ mod tests {
             "{client}"
         );
         let legacy = generate(SPEC, &opts()).unwrap();
-        assert!(!file(&legacy, "client.rs").contains("ClientResponse"));
+        let legacy_client = file(&legacy, "client.rs");
+        assert!(
+            legacy_client.contains("enum ClientResponse {"),
+            "{legacy_client}"
+        );
+        assert_eq!(
+            legacy_client.matches("reqwest::blocking::Response").count(),
+            2,
+            "{legacy_client}"
+        );
     }
 }

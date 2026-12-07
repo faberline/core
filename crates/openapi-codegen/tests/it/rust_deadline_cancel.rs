@@ -92,10 +92,13 @@ fn main() {
 }
 "#;
 
-fn opts(target: TargetProfile) -> GenOptions {
-    GenOptions::new(Lang::Rust, PathBuf::new(), PathBuf::new(), "createClient")
-        .with_target(target)
-        .with_emit_hooks(false)
+fn opts(target: Option<TargetProfile>) -> GenOptions {
+    let opts = GenOptions::new(Lang::Rust, PathBuf::new(), PathBuf::new(), "createClient")
+        .with_emit_hooks(false);
+    match target {
+        Some(t) => opts.with_target(t),
+        None => opts,
+    }
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -111,9 +114,13 @@ fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
-fn materialize(output: &GeneratedOutput, path: &Path) {
+fn materialize(output: &GeneratedOutput, path: &Path, manifest: bool) {
     output.write_to_dir(path).expect("write generated output");
-    assert!(path.join(".openapi-codegen.json").is_file());
+    if manifest {
+        assert!(path.join(".openapi-codegen.json").is_file());
+    } else {
+        assert!(!path.join(".openapi-codegen.json").exists());
+    }
 }
 
 fn assert_success(output: &Output, what: &str) {
@@ -234,12 +241,27 @@ fn first_line(child: &mut std::process::Child, want: &str) {
 
 #[test]
 fn generated_rust_client_deadline_and_cancel() {
-    let root = temp_dir("rust");
+    deadline_and_cancel("rust", Some(TargetProfile::Rust(RustTarget::Rust2021)));
+}
+
+/// The legacy output (`generate` with no target profile) is the client that
+/// lumen uses. Its cancel must close the socket at once too (core#763).
+#[test]
+fn generated_legacy_rust_client_deadline_and_cancel() {
+    deadline_and_cancel("legacy", None);
+}
+
+fn deadline_and_cancel(label: &str, target: Option<TargetProfile>) {
+    let root = temp_dir(label);
     let source = root.join("src");
-    let target = TargetProfile::Rust(RustTarget::Rust2021);
-    let generated =
-        generate_for_target(SPEC, &opts(target), target).expect("generate Rust deadline client");
-    materialize(&generated, &source);
+    let generated = match target {
+        Some(t) => {
+            generate_for_target(SPEC, &opts(Some(t)), t).expect("generate Rust deadline client")
+        }
+        None => openapi_codegen::generate(SPEC, &opts(None))
+            .expect("generate legacy Rust deadline client"),
+    };
+    materialize(&generated, &source, target.is_some());
     fs::rename(source.join("mod.rs"), source.join("lib.rs")).expect("install Rust lib root");
     fs::write(
         root.join("Cargo.toml"),
@@ -298,6 +320,8 @@ tokio = { version = "1", features = ["rt", "time"] }
         2,
         "cancel call sent one request"
     );
+    // The cancel case has no request deadline: a socket that stays open until
+    // a request timeout fails this 5 s bound (acceptance 1 of core#763).
     wait_for(&closed, 2);
     drop(child.stdin.take());
     assert!(child.wait().expect("wait for cancel consumer").success());
