@@ -301,7 +301,7 @@ pub fn emit_with(
     auth: Option<&FileBearerAuth>,
     managed: Option<&ManagedAuth>,
 ) -> String {
-    emit_inner(ops, tm, auth, managed, false)
+    emit_async(ops, tm, auth, managed, false)
 }
 
 fn emit_inner(
@@ -1152,19 +1152,33 @@ fn swap_any(text: &mut String, old: &str, new: &str) {
     *text = text.replace(old, new);
 }
 
-/// The client text for a target profile: the text of `emit_with`, with the
-/// transport response type replaced by `ClientResponse` (defined once), the
-/// send helpers replaced by the async path, and an async client next to the
-/// blocking one. `emit_with` itself does not change, so its output is the same.
+/// The client text for a target profile. See `emit_async`.
 pub fn emit_for_target(
     ops: &[OperationIR],
     tm: &TypeMap,
     auth: Option<&FileBearerAuth>,
     managed: Option<&ManagedAuth>,
 ) -> String {
+    emit_async(ops, tm, auth, managed, true)
+}
+
+/// The client text of both outputs (`target` is true for a target profile):
+/// the text of `emit_inner`, with the transport response type replaced by
+/// `ClientResponse` (defined once), the send helpers replaced by the async path,
+/// and an async client next to the blocking one. The legacy output (`target`
+/// false) takes the same send path, so a cancel or a deadline closes the socket
+/// at once. Both outputs send on the async client; the legacy NDJSON upload
+/// keeps the blocking body (`method.rs`).
+fn emit_async(
+    ops: &[OperationIR],
+    tm: &TypeMap,
+    auth: Option<&FileBearerAuth>,
+    managed: Option<&ManagedAuth>,
+    target: bool,
+) -> String {
     const MARK: &str = "/// Sends one request. With a cancel token";
     const RETRY_MARK: &str = "/// Sends with the retry policy of the client.";
-    let mut text = emit_inner(ops, tm, auth, managed, true)
+    let mut text = emit_inner(ops, tm, auth, managed, target)
         .replace("req.send()", "req.send().map(ClientResponse::new)")
         .replace("reqwest::blocking::Response", "ClientResponse");
     debug_assert!(text.contains(MARK), "the send helper marker moved");
@@ -1267,7 +1281,11 @@ pub fn emit_for_target(
             .as_ref()
             .is_some_and(|b| b.media_kind == MediaKind::Ndjson)
     });
-    let send_ndjson = if ndjson_upload { SEND_NDJSON } else { "" };
+    let send_ndjson = if target && ndjson_upload {
+        SEND_NDJSON
+    } else {
+        ""
+    };
     text.replace_range(
         start..end,
         &format!("{CLIENT_RESPONSE}\n{SEND_ASYNC}{send_ndjson}"),

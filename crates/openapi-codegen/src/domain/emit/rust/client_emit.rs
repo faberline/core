@@ -1,5 +1,6 @@
-//! Emit a `reqwest::blocking` Rust client: one method per operation, returning
-//! the serde-deserialized response.
+//! Emit a Rust client: one method per operation, returning the serde-deserialized
+//! response. Both outputs send on an async `reqwest` client inside a current-thread
+//! `tokio` runtime; the legacy NDJSON upload keeps the blocking body.
 
 mod client;
 mod literal;

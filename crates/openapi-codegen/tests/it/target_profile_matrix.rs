@@ -412,7 +412,7 @@ fn legacy_default_output_contract() {
         output_fingerprint(&rust),
         vec![
             ("models.rs", 9804341337094805699),
-            ("client.rs", 1845690417622447947),
+            ("client.rs", 575382670908858769),
             ("mod.rs", 10596960125496975377),
         ]
     );
