@@ -218,3 +218,38 @@ async fn every_save_holds_the_node_lock() {
         "a save ran without the node lock; an entry could ship before it is durable"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_saves_and_tick_lock_waits_are_counted() {
+    let (host, slow, _dir) = slow_leader().await;
+    slow.delay_ms.store(150, Ordering::SeqCst);
+    let proposer = host.clone();
+    let task = tokio::spawn(async move { proposer.propose(vec![1]).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        host.shared.slow_saves.load(Ordering::SeqCst) >= 1,
+        "a 150 ms save was not counted as a slow save"
+    );
+    assert!(
+        host.shared.tick_lock_waits.load(Ordering::SeqCst) >= 1,
+        "the tick task waited behind a 150 ms save but no tick lock wait was counted"
+    );
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_host_counts_no_slow_save_and_no_tick_wait() {
+    let (host, slow, _dir) = slow_leader().await;
+    slow.delay_ms.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        host.shared.slow_saves.load(Ordering::SeqCst),
+        0,
+        "an idle host with fast saves counted a slow save"
+    );
+    assert_eq!(
+        host.shared.tick_lock_waits.load(Ordering::SeqCst),
+        0,
+        "an idle host counted a tick lock wait"
+    );
+}
