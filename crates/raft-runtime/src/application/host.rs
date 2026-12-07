@@ -103,6 +103,7 @@ pub(crate) struct Shared {
     pub(crate) latched_failure: StdMutex<Option<StorageFailed>>,
     pub(crate) last_view: StdMutex<transitions::NodeView>,
     pub(crate) undeliverable_never_addressed: AtomicU64,
+    pub(crate) snapshot_send_failures: AtomicU64,
     pub(crate) proposal_rejected_before_routing: AtomicU64,
     pub(crate) proposal_rejected_before_append: AtomicU64,
     pub(crate) lifecycle_generation: AtomicU64,

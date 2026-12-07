@@ -1,55 +1,8 @@
 //! A three-voter cluster writes the election log lines at `info`, under the
 //! `raft_runtime::election` target, when it elects its first leader.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex, OnceLock};
-
-use tracing_subscriber::fmt::MakeWriter;
-
 use crate::support::cluster::{await_leader, cluster};
-
-/// A shared in-memory writer for the global test subscriber.
-#[derive(Clone, Default)]
-struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Buffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Buffer {
-    type Writer = Buffer;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Installs one global `info` subscriber for this test binary and returns its
-/// buffer. No other test in this binary installs a subscriber.
-fn capture() -> &'static Buffer {
-    static CAPTURE: OnceLock<Buffer> = OnceLock::new();
-    CAPTURE.get_or_init(|| {
-        let buf = Buffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(buf.clone())
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("subscriber installs once");
-        buf
-    })
-}
-
-fn captured() -> String {
-    String::from_utf8_lossy(&capture().0.lock().unwrap()).into_owned()
-}
+use crate::support::log_capture::{capture, captured};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forced_election_logs_start_vote_and_leader_lines() {

@@ -122,6 +122,7 @@ impl RaftHost {
             latched_failure: StdMutex::new(None),
             last_view: StdMutex::new(last_view),
             undeliverable_never_addressed: AtomicU64::new(0),
+            snapshot_send_failures: AtomicU64::new(0),
             proposal_rejected_before_routing: AtomicU64::new(0),
             proposal_rejected_before_append: AtomicU64::new(0),
             lifecycle_generation: AtomicU64::new(0),
