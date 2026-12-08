@@ -114,6 +114,12 @@ pub(crate) struct Shared {
     pub(crate) max_resident_log_bytes: usize,
     pub(crate) shutdown_started: AtomicBool,
     pub(crate) shutdown_tx: watch::Sender<Option<HostShutdownReport>>,
+    /// Saves that took 50 ms or more (core#772).
+    pub(crate) slow_saves: AtomicU64,
+    /// Tick waits for the node lock of five ticks or more (core#772).
+    pub(crate) tick_lock_waits: AtomicU64,
+    /// Tick sleeps that woke five ticks or more late (core#772).
+    pub(crate) late_ticks: AtomicU64,
 }
 
 /// The host's storage port. `Any` lets the composition root hand the concrete
@@ -190,7 +196,21 @@ impl Shared {
         if let Some(err) = self.latched_failure.lock().unwrap().clone() {
             return Err(err);
         }
-        match persist_node(self.storage.as_ref(), node) {
+        let save_started = Instant::now();
+        let saved = persist_node(self.storage.as_ref(), node);
+        let save = save_started.elapsed();
+        if save >= Duration::from_millis(50) {
+            let slow_saves_total = self.slow_saves.fetch_add(1, Ordering::SeqCst) + 1;
+            tracing::warn!(
+                target: "raft_runtime::tick",
+                node = self.id.get(),
+                group = self.group_id.as_str(),
+                save_ms = save.as_millis() as u64,
+                slow_saves_total,
+                "raft: slow save"
+            );
+        }
+        match saved {
             Ok(()) => Ok(()),
             Err(e) => {
                 let err = StorageFailed {
