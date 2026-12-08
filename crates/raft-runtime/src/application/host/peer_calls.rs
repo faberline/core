@@ -57,7 +57,7 @@ impl Shared {
                 );
             }
             n.handle(to, reply);
-            if self.persist(&n).is_err() {
+            if self.persist_in_async(&n).is_err() {
                 return;
             }
             self.apply_ready(&mut n);

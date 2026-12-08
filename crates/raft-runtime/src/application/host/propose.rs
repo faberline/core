@@ -121,7 +121,7 @@ impl Shared {
         // The one persist of the batch. On failure no entry is applied; each
         // waiter gets the failure with its own index, and its permit stays
         // host-owned in `pending_admission`.
-        match self.persist(&n) {
+        match self.persist_in_async(&n) {
             Ok(()) => {
                 self.apply_ready(&mut n); // sole voter queues its committed apply here
                 for (reply, identity) in admitted {

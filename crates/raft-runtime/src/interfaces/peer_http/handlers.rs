@@ -23,7 +23,7 @@ pub(crate) async fn request_vote(
     }
     let mut n = s.node.lock().await;
     n.handle(env.from, RaftMsg::Vote(env.req));
-    if s.persist(&n).is_err() {
+    if s.persist_in_async(&n).is_err() {
         return Json(VoteResp {
             term: Term::new(0),
             granted: false,
@@ -59,7 +59,7 @@ impl Shared {
     ) -> AppendResp {
         let mut n = self.node.lock().await;
         n.handle(from, RaftMsg::Append(req));
-        if self.persist(&n).is_err() {
+        if self.persist_in_async(&n).is_err() {
             return AppendResp {
                 term: Term::new(0),
                 success: false,
@@ -167,7 +167,7 @@ pub(crate) async fn timeout_now(
     }
     let mut n = s.node.lock().await;
     n.handle(env.from, RaftMsg::TimeoutNow(env.req));
-    if s.persist(&n).is_err() {
+    if s.persist_in_async(&n).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     StatusCode::OK.into_response()

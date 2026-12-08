@@ -191,6 +191,20 @@ impl Shared {
         }
     }
 
+    /// `persist` for a caller on an async task. A blocking save must not stop
+    /// a runtime worker. On a multi-thread runtime the save runs under
+    /// `block_in_place`, which hands the other tasks of this worker (the tick,
+    /// the peer calls) to another thread while the save waits for the disk.
+    /// On a current-thread runtime `block_in_place` panics, so the save runs in place.
+    pub(crate) fn persist_in_async(&self, node: &RaftNode) -> Result<(), StorageFailed> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.persist(node))
+            }
+            _ => self.persist(node),
+        }
+    }
+
     pub(crate) fn persist(&self, node: &RaftNode) -> Result<(), StorageFailed> {
         self.observe(node);
         if let Some(err) = self.latched_failure.lock().unwrap().clone() {

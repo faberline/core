@@ -175,7 +175,7 @@ impl RaftHost {
                     if tick_then_maybe_persist(
                         &mut n,
                         &mut first_tick,
-                        |node| s.persist(node).is_ok(),
+                        |node| s.persist_in_async(node).is_ok(),
                         || s.latched_failure.lock().unwrap().is_some(),
                     ) {
                         s.apply_ready(&mut n);

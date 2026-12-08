@@ -9,5 +9,6 @@ mod peer_lane;
 mod read_index_peer;
 mod routes;
 mod shutdown_cutoffs;
+mod slow_group;
 mod snapshot_preflight;
 mod tick;
