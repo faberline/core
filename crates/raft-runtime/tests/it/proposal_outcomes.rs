@@ -631,6 +631,133 @@ async fn uncommitted_proposal_superseded_by_leader_change_returns_ambiguous() {
     }
 }
 
+/// A proposal truncated by a newer leader with no entry at its index must not
+/// wait for the propose timeout.
+///
+/// Node 0 proposes at (index, term 1) and stays uncommitted. Node 1 takes over
+/// in a later term with a shorter log: it sends no entry at the proposal's index.
+/// The proposal is gone, so the proposer must receive Ambiguous at once, naming
+/// the replacing log, and must not wait for the 2 s propose timeout.
+#[tokio::test]
+async fn truncated_proposal_without_replacement_returns_ambiguous_promptly() {
+    use raft_core::VoteResp;
+
+    let sm = TestSm::new();
+    let dir = TempDir::new().unwrap();
+    let store = RaftStore::open(
+        dir.path().to_str().unwrap(),
+        NodeId::new(0),
+        FsyncPolicy::Os,
+    )
+    .unwrap();
+    let cfg = HostConfig::default().with_propose_timeout(Duration::from_secs(2));
+    let host = Arc::new(RaftHost::spawn(
+        NodeId::new(0),
+        Membership::new(vec![NodeId::new(0), NodeId::new(1)], vec![]),
+        HashMap::new(),
+        store,
+        sm.clone() as Arc<dyn RaftStateMachine>,
+        cfg,
+    ));
+
+    // Wait until node 0 campaigns, then grant voter 1's vote so node 0 becomes leader.
+    let start = std::time::Instant::now();
+    loop {
+        let term = host_current_term(&host);
+        host.step_vote_response(
+            NodeId::new(1),
+            VoteResp {
+                term: Term::new(term + 1),
+                granted: true,
+                pre_vote: true,
+            },
+        )
+        .await;
+        let term = host_current_term(&host);
+        if term > 0 {
+            host.step_vote_response(
+                NodeId::new(1),
+                VoteResp {
+                    term: Term::new(term),
+                    granted: true,
+                    pre_vote: false,
+                },
+            )
+            .await;
+            if host.is_leader().await {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if start.elapsed() > Duration::from_secs(2) {
+            panic!("node 0 did not become leader within deadline");
+        }
+    }
+
+    let leader_term = host_current_term(&host);
+    assert!(leader_term > 0);
+    let base = host.status().await.last_index;
+
+    // Propose on leader node 0. Because voter 1 has not acknowledged it,
+    // the proposal is appended at index base + 1 but cannot commit.
+    let host_clone = Arc::clone(&host);
+    let propose_task = tokio::spawn(async move {
+        host_clone
+            .propose_outcome(b"truncated-command".to_vec())
+            .await
+    });
+
+    // Give the proposal a moment to be appended and enter the apply-wait loop.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Leader change: node 1 takes over in term leader_term + 1 with a log that
+    // ends at `base`. No entry takes the proposal's index, so it is truncated.
+    let replacing_term = leader_term + 1;
+    let entries = noop_prefix(base, replacing_term);
+    let supersede_req = AppendReq {
+        term: Term::new(replacing_term),
+        leader: NodeId::new(1),
+        prev_log_index: Index::new(0),
+        prev_log_term: Term::new(0),
+        entries,
+        leader_commit: Index::new(base),
+        read_round: 0,
+    };
+
+    let resp = host
+        .step_append_entries(NodeId::new(1), supersede_req)
+        .await;
+    assert!(resp.success, "append entries must succeed");
+
+    // The proposer must receive Ambiguous at once, without waiting for propose_timeout.
+    let outcome = tokio::time::timeout(Duration::from_secs(1), propose_task)
+        .await
+        .expect("proposer must receive outcome promptly without waiting for propose_timeout")
+        .expect("propose task did not panic");
+
+    let expected_reason = format!(
+        "raft: proposal at index {} (term {leader_term}) truncated: log ends at index {base} in term {replacing_term}",
+        base + 1
+    );
+    match outcome {
+        ProposalOutcome::Ambiguous { index, reason } => {
+            assert_eq!(
+                index,
+                Some(Index::new(base + 1)),
+                "ambiguous outcome must identify the proposal index"
+            );
+            assert_eq!(
+                reason, expected_reason,
+                "reason must name the truncated proposal and the replacing log"
+            );
+        }
+        ProposalOutcome::Completed { index } => {
+            panic!("proposer must NOT receive Completed for truncated entry at index {index}");
+        }
+        other => panic!("expected Ambiguous outcome for truncated proposal, got: {other:?}"),
+    }
+}
+
 /// Keep the proposal future unpolled while a newer leader commits two entries
 /// and the ordered applier compacts them. No scheduler timing determines whether
 /// the waiter observes the resident log or the compacted prefix.
