@@ -228,6 +228,18 @@ impl Shared {
                         reason: format!("raft: proposal identity unavailable after compaction at index {index} (term {term})"),
                     });
                 }
+                if entry_term.is_none() && index > n.last_index() {
+                    // A newer leader truncated the entry and no entry took its
+                    // place: the proposal is gone, so answer now.
+                    return Some(ProposalOutcome::Ambiguous {
+                        index: Some(index),
+                        reason: format!(
+                            "raft: proposal at index {index} (term {term}) truncated: log ends at index {} in term {}",
+                            n.last_index(),
+                            n.current_term()
+                        ),
+                    });
+                }
             }
             tokio::select! {
                 _ = rx.changed() => {}

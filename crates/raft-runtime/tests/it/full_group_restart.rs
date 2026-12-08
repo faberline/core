@@ -79,6 +79,36 @@ async fn await_leader_among(hosts: &[Arc<RaftHost>]) -> usize {
     }
 }
 
+/// Wait until all voters follow one leader of the same term and every voter has
+/// committed its first entry of that term (the leader no-op, index above
+/// `first_life_last`). A proposal then meets a leader that holds its term.
+async fn await_settled_leader_among(hosts: &[Arc<RaftHost>], first_life_last: Index) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut statuses = Vec::new();
+        for host in hosts {
+            statuses.push(host.status().await);
+        }
+        let first = &statuses[0];
+        let settled = first.leader.is_some()
+            && statuses.iter().all(|status| {
+                status.term == first.term
+                    && status.leader == first.leader
+                    && status.commit_index == status.last_index
+                    && status.commit_index > first_life_last.get()
+            });
+        if settled {
+            if let Some(leader) = statuses.iter().position(|status| status.is_leader) {
+                return leader;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("no settled leader after full group restart: {statuses:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_applied_at_least(sms: &[Arc<TestSm>], at_least: Index, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -210,7 +240,7 @@ async fn three_voter_full_group_restart_keeps_history_and_commits_in_the_new_ter
     }
     let new_hosts: Vec<Arc<RaftHost>> = second.iter().map(|(h, _, _)| h.clone()).collect();
     let new_sms: Vec<Arc<TestSm>> = second.iter().map(|(_, sm, _)| sm.clone()).collect();
-    let new_leader = await_leader_among(&new_hosts).await;
+    let new_leader = await_settled_leader_among(&new_hosts, last).await;
 
     // The first entry of the new term must commit and apply on all voters.
     let new_last = match tokio::time::timeout(
