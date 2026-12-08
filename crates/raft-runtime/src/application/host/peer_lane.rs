@@ -2,7 +2,9 @@ use super::*;
 
 /// Pending work for one peer lane.
 ///
-/// Only consecutive, unsent `Append` requests may coalesce. Every other Raft
+/// Only consecutive, unsent `Append` requests, and consecutive, unsent
+/// `InstallSnapshot` requests, may coalesce (the newer one carries the newer
+/// snapshot). Every other Raft
 /// message is a FIFO barrier: a later heartbeat must neither replace nor pass
 /// a pending control message such as `TimeoutNow`.
 #[derive(Default)]
@@ -18,6 +20,13 @@ impl PeerLaneQueue {
                     *pending = next;
                 } else {
                     self.messages.push_back(RaftMsg::Append(next));
+                }
+            }
+            RaftMsg::InstallSnapshot(next) => {
+                if let Some(RaftMsg::InstallSnapshot(pending)) = self.messages.back_mut() {
+                    *pending = next;
+                } else {
+                    self.messages.push_back(RaftMsg::InstallSnapshot(next));
                 }
             }
             control => self.messages.push_back(control),

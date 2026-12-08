@@ -164,3 +164,28 @@ fn peer_lane_keeps_every_non_append_message_lossless_and_fifo() {
     }
     assert!(queue.dequeue().is_none());
 }
+
+fn install_snapshot(snapshot_index: u64) -> RaftMsg {
+    RaftMsg::InstallSnapshot(InstallSnapshotReq {
+        term: Term::new(1),
+        leader: NodeId::new(1),
+        snapshot_index: Index::new(snapshot_index),
+        snapshot_term: Term::new(1),
+        data: [0_u8].to_vec(),
+    })
+}
+
+#[test]
+fn peer_lane_coalesces_adjacent_pending_install_snapshots() {
+    let mut queue = PeerLaneQueue::default();
+    queue.enqueue(install_snapshot(9));
+    queue.enqueue(install_snapshot(17));
+    queue.enqueue(timeout_now(60));
+    queue.enqueue(install_snapshot(25));
+
+    assert_eq!(queue.len(), 3);
+    assert_same_message(queue.dequeue().unwrap(), install_snapshot(17));
+    assert_timeout_now(queue.dequeue(), 60, 7);
+    assert_same_message(queue.dequeue().unwrap(), install_snapshot(25));
+    assert!(queue.dequeue().is_none());
+}

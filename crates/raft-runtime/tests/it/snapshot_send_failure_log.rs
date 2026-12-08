@@ -84,24 +84,28 @@ async fn failed_install_snapshot_logs_peer_index_error_and_total() {
     let peer = format!("peer={offline}");
     let snapshot_index = format!("snapshot_index={}", base + 8);
     let deadline = Instant::now() + Duration::from_secs(10);
+    let needles = [
+        "raft: snapshot send failed",
+        peer.as_str(),
+        snapshot_index.as_str(),
+        "failures_total=",
+        "error=",
+        "invalid capable snapshot reply",
+    ];
     loop {
+        // The log buffer is shared by every test of this binary. Look for one
+        // line that holds every needle, so that the failure lines of another
+        // test do not count.
         let log = captured();
-        if log.contains("raft: snapshot send failed") {
-            for needle in [
-                "raft: snapshot send failed",
-                peer.as_str(),
-                snapshot_index.as_str(),
-                "failures_total=",
-                "error=",
-                "invalid capable snapshot reply",
-            ] {
-                assert!(log.contains(needle), "missing {needle:?} in:\n{log}");
-            }
+        if log
+            .lines()
+            .any(|line| needles.iter().all(|needle| line.contains(needle)))
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no snapshot send failure line within 10 s; log:\n{log}"
+            "no snapshot send failure line with {needles:?} within 10 s; log:\n{log}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -17,10 +18,13 @@ impl RaftHost {
         Router::new()
             .route("/raft/request-vote", post(request_vote))
             .route("/raft/append-entries", post(append_entries))
-            .route("/raft/install-snapshot", post(install_snapshot))
+            .route(
+                "/raft/install-snapshot",
+                post(install_snapshot).layer(DefaultBodyLimit::disable()),
+            )
             .route(
                 "/raft/install-snapshot-capable",
-                post(install_snapshot_capable),
+                post(install_snapshot_capable).layer(DefaultBodyLimit::disable()),
             )
             .route("/raft/timeout-now", post(timeout_now))
             .route(Self::PUBLISH_PATH, post(publish_handler))

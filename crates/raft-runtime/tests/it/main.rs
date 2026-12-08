@@ -16,6 +16,7 @@ mod group_registry;
 mod host_shutdown_deadline;
 mod host_status;
 mod joiner_readiness;
+mod lagging_follower_snapshot_catch_up;
 mod leader_wait;
 mod leadership_transfer;
 mod legacy_store_migration;
