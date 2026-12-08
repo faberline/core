@@ -100,7 +100,16 @@ impl HttpPeerClient {
             .send()
             .await
         {
-            Ok(r) => r.bytes().await.ok().map(|b| b.to_vec()),
+            Ok(r) => {
+                if !r.status().is_success() {
+                    tracing::warn!(
+                        url,
+                        status = %r.status(),
+                        "raft: peer answered with an error status"
+                    );
+                }
+                r.bytes().await.ok().map(|b| b.to_vec())
+            }
             Err(_) => None,
         }
     }
