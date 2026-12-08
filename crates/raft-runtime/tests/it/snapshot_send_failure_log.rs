@@ -1,7 +1,8 @@
 //! A failed `InstallSnapshot` send from the leader logs one `warn` line with
 //! the peer, the snapshot index, the error and a running failure total.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raft_runtime::{Index, NodeId};
@@ -24,11 +25,14 @@ async fn failed_install_snapshot_logs_peer_index_error_and_total() {
     // Blackhole the offline voter while the values are proposed, so that it
     // lags behind the log that the leader later compacts.
     let (listener, blackhole_url) = bind().await;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_in_task = Arc::clone(&accepted);
     let blackhole = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            accepted_in_task.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
                 let _stream = stream;
                 std::future::pending::<()>().await;
@@ -40,6 +44,17 @@ async fn failed_install_snapshot_logs_peer_index_error_and_total() {
         .upsert_peer(NodeId::new(offline as u64), blackhole_url)
         .await;
 
+    // Wait until the leader really talks to the blackhole, so that the switch
+    // is in force before the first proposal.
+    let switch_deadline = Instant::now() + Duration::from_secs(10);
+    while accepted.load(Ordering::Acquire) == 0 {
+        assert!(
+            Instant::now() < switch_deadline,
+            "the leader never used the blackhole address"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     for value in 1_u8..=8 {
         nodes[leader].host.propose(vec![value]).await.unwrap();
     }
@@ -49,6 +64,10 @@ async fn failed_install_snapshot_logs_peer_index_error_and_total() {
     while nodes[live].sm.applied.load(Ordering::Acquire) < base + 8 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        nodes[offline].sm.applied.load(Ordering::Acquire) < base + 8,
+        "the offline voter must lag behind the compacted log"
+    );
     nodes[leader]
         .host
         .snapshot_and_compact_through_quorum_outcome(Index::new(base + 8))
