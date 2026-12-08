@@ -157,6 +157,20 @@ mod tests {
         format!("http://127.0.0.1:{port}")
     }
 
+    /// A base URL whose every connection is accepted and dropped at once, so a
+    /// request fails with a transport error. The listener stays bound for the
+    /// life of the process, so no other test can get this port.
+    fn dropping_base() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
     #[tokio::test]
     async fn call_retries_a_transport_failure_then_succeeds() {
         let base = serve(vec![None, Some(OK_200)]);
@@ -178,10 +192,8 @@ mod tests {
     #[tokio::test]
     #[should_panic(expected = "failed after 6 attempts")]
     async fn call_panics_after_the_retry_budget() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        Api::new(&format!("http://127.0.0.1:{port}"))
+        let base = dropping_base();
+        Api::new(&base)
             .call(Method::GET, "/x", None, Duration::from_secs(1))
             .await;
     }
@@ -195,14 +207,8 @@ mod tests {
     async fn answers_is_true_for_a_2xx_and_false_for_a_closed_port() {
         let base = serve(vec![Some(OK_200)]);
         assert!(Api::new(&base).answers("/x").await);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        assert!(
-            !Api::new(&format!("http://127.0.0.1:{port}"))
-                .answers("/x")
-                .await
-        );
+        let dropping = dropping_base();
+        assert!(!Api::new(&dropping).answers("/x").await);
     }
 
     #[tokio::test]
