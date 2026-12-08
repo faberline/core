@@ -133,15 +133,45 @@ impl RaftHost {
             max_resident_log_bytes,
             shutdown_started: AtomicBool::new(false),
             shutdown_tx,
+            slow_saves: AtomicU64::new(0),
+            tick_lock_waits: AtomicU64::new(0),
+            late_ticks: AtomicU64::new(0),
         });
 
         let s = Arc::clone(&shared);
         let tick = tokio::spawn(async move {
             let mut first_tick = true;
             loop {
+                let before_sleep = Instant::now();
                 tokio::time::sleep(s.cfg.tick()).await;
+                let late = before_sleep.elapsed().saturating_sub(s.cfg.tick());
+                if late >= s.cfg.tick() * 5 {
+                    let late_ticks_total = s.late_ticks.fetch_add(1, Ordering::SeqCst) + 1;
+                    tracing::warn!(
+                        target: "raft_runtime::tick",
+                        node = s.id.get(),
+                        group = s.group_id.as_str(),
+                        late_ms = late.as_millis() as u64,
+                        late_ticks_total,
+                        "raft: tick task woke late"
+                    );
+                }
+                let lock_started = Instant::now();
                 {
                     let mut n = s.node.lock().await;
+                    let lock_wait = lock_started.elapsed();
+                    if lock_wait >= s.cfg.tick() * 5 {
+                        let tick_lock_waits_total =
+                            s.tick_lock_waits.fetch_add(1, Ordering::SeqCst) + 1;
+                        tracing::warn!(
+                            target: "raft_runtime::tick",
+                            node = s.id.get(),
+                            group = s.group_id.as_str(),
+                            wait_ms = lock_wait.as_millis() as u64,
+                            tick_lock_waits_total,
+                            "raft: tick waited for the node lock"
+                        );
+                    }
                     if tick_then_maybe_persist(
                         &mut n,
                         &mut first_tick,
