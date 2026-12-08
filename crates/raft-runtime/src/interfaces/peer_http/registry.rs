@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -31,7 +31,10 @@ impl RaftRegistry {
         Router::new()
             .route("/raft/request-vote", post(request_vote_demux))
             .route("/raft/append-entries", post(append_entries_demux))
-            .route("/raft/install-snapshot", post(install_snapshot_demux))
+            .route(
+                "/raft/install-snapshot",
+                post(install_snapshot_demux).layer(DefaultBodyLimit::disable()),
+            )
             .route("/raft/timeout-now", post(timeout_now_demux))
             .route(RaftHost::PUBLISH_PATH, post(publish_demux))
             .route(RaftHost::READ_INDEX_PATH, post(read_index_demux))

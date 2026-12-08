@@ -1,6 +1,6 @@
 use raft_core::NodeId;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -52,6 +52,7 @@ pub struct TestSm {
     pub fail_restore: AtomicBool,
     pub restore_attempts: AtomicU64,
     pub snapshot_capable: AtomicBool,
+    pub snapshot_bytes: AtomicUsize,
     pub snapshot_capability_calls: AtomicU64,
     pub drop_capability_after_first_probe: AtomicBool,
 }
@@ -63,10 +64,26 @@ impl TestSm {
             fail_restore: AtomicBool::new(false),
             restore_attempts: AtomicU64::new(0),
             snapshot_capable: AtomicBool::new(true),
+            snapshot_bytes: AtomicUsize::new(0),
             snapshot_capability_calls: AtomicU64::new(0),
             drop_capability_after_first_probe: AtomicBool::new(false),
         })
     }
+}
+
+impl TestSm {
+    fn write_blob(&self, writer: &mut dyn std::io::Write) -> Result<(), StateMachineError> {
+        let n = self.snapshot_bytes.load(Ordering::Acquire);
+        writer
+            .write_all(&Vec::from_iter(std::iter::repeat_n(0xAB_u8, n)))
+            .map_err(|e| StateMachineError::other(e.to_string()))
+    }
+}
+
+fn drain(reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
+    std::io::copy(reader, &mut std::io::sink())
+        .map(|_| ())
+        .map_err(|e| StateMachineError::other(e.to_string()))
 }
 
 impl RaftStateMachine for TestSm {
@@ -86,17 +103,18 @@ impl RaftStateMachine for TestSm {
         self.applied.store(index.get(), Ordering::Release);
         Ok(())
     }
-    fn snapshot(&self, _writer: &mut dyn std::io::Write) -> Result<(), StateMachineError> {
-        Ok(())
+    fn snapshot(&self, writer: &mut dyn std::io::Write) -> Result<(), StateMachineError> {
+        self.write_blob(writer)
     }
     fn snapshot_at(
         &self,
         _index: Index,
-        _writer: &mut dyn std::io::Write,
+        writer: &mut dyn std::io::Write,
     ) -> Result<(), StateMachineError> {
-        Ok(())
+        self.write_blob(writer)
     }
-    fn validate_snapshot(&self, _reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
+    fn validate_snapshot(&self, reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
+        drain(reader)?;
         self.restore_attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_restore.load(Ordering::Acquire) {
             return Err(StateMachineError::other(
@@ -105,7 +123,8 @@ impl RaftStateMachine for TestSm {
         }
         Ok(())
     }
-    fn restore(&self, _reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
+    fn restore(&self, reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
+        drain(reader)?;
         if self.fail_restore.load(Ordering::Acquire) {
             return Err(StateMachineError::other(
                 "injected snapshot restore failure",
