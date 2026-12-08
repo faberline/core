@@ -8,13 +8,38 @@ impl Shared {
     pub(crate) async fn send_request(self: Arc<Self>, to: NodeId, msg: RaftMsg) {
         let reply = match msg {
             RaftMsg::InstallSnapshot(req) => {
+                let snapshot_index = req.snapshot_index.get();
                 if self.peer_client.discard_if_withdrawn(&to) {
+                    tracing::warn!(
+                        target: "raft_runtime::snapshot",
+                        node = self.id.get(),
+                        group = self.group_id.as_str(),
+                        peer = to.get(),
+                        snapshot_index = snapshot_index,
+                        "raft: snapshot send skipped, peer address withdrawn"
+                    );
                     return;
                 }
-                self.request_snapshot(to, req, self.sm.snapshot_capability())
+                match self
+                    .request_snapshot(to, req, self.sm.snapshot_capability())
                     .await
-                    .ok()
-                    .map(RaftMsg::InstallSnapshotResp)
+                {
+                    Ok(resp) => Some(RaftMsg::InstallSnapshotResp(resp)),
+                    Err(error) => {
+                        let total = self.snapshot_send_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        tracing::warn!(
+                            target: "raft_runtime::snapshot",
+                            node = self.id.get(),
+                            group = self.group_id.as_str(),
+                            peer = to.get(),
+                            snapshot_index = snapshot_index,
+                            failures_total = total,
+                            error = %error,
+                            "raft: snapshot send failed"
+                        );
+                        None
+                    }
+                }
             }
             msg => self.delivery.deliver(to, msg).await,
         };
